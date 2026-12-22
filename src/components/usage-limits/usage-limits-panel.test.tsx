@@ -217,6 +217,72 @@ describe("UsageLimitsPanel", () => {
     )
     expect(h.info).not.toHaveBeenCalled()
   })
+
+  it("refreshes once on visit in on-demand mode without starting a periodic polling timer", async () => {
+    const setIntervalSpy = vi.spyOn(window, "setInterval")
+    const onDemandSnapshot: UsageLimitsSnapshot = {
+      ...snapshot,
+      settings: {
+        ...snapshot.settings,
+        interval_mins: 0,
+      },
+    }
+    useUsageLimitsStore.setState({ snapshot: onDemandSnapshot })
+    h.snapshot.mockResolvedValue(onDemandSnapshot)
+    h.refresh.mockResolvedValue(onDemandSnapshot)
+
+    render(withIntl(<UsageLimitsPanel />))
+    await screen.findByTestId("usage-limit-card")
+    expect(h.refresh).toHaveBeenCalledTimes(1)
+    expect(h.refresh).toHaveBeenCalledWith()
+
+    const watchCalls = setIntervalSpy.mock.calls.filter(
+      ([, delay]) => delay === 60_000
+    )
+    expect(watchCalls).toHaveLength(0)
+    setIntervalSpy.mockRestore()
+  })
+
+  it("saves interval_mins: 0 when On demand is selected in settings and shows the on-demand hint", async () => {
+    const user = userEvent.setup()
+    const onDemandSnapshot: UsageLimitsSnapshot = {
+      ...snapshot,
+      revision: 2,
+      settings: {
+        ...snapshot.settings,
+        interval_mins: 0,
+      },
+    }
+    h.save.mockResolvedValue(onDemandSnapshot)
+
+    render(withIntl(<UsageLimitsPanel />))
+    await screen.findByTestId("usage-limit-card")
+
+    await user.click(screen.getByRole("button", { name: "Limit settings" }))
+    expect(screen.getByText(en.UsageLimits.intervalHint)).toBeInTheDocument()
+
+    const select = screen.getByRole("combobox", {
+      name: en.UsageLimits.intervalTitle,
+    })
+    await user.click(select)
+    await user.click(
+      await screen.findByRole("option", {
+        name: en.UsageLimits.intervalOnDemand,
+      })
+    )
+
+    await waitFor(() =>
+      expect(h.save).toHaveBeenCalledWith({
+        ...snapshot.settings,
+        interval_mins: 0,
+      })
+    )
+    await waitFor(() =>
+      expect(
+        screen.getByText(en.UsageLimits.intervalHintOnDemand)
+      ).toBeInTheDocument()
+    )
+  })
 })
 
 describe("UsageLimitsPanel with an extension's usage source", () => {

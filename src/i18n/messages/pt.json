@@ -14293,6 +14293,8 @@
     "masterHint": "Lê os logins que os agentes guardam nesta máquina e pergunta os limites a cada fornecedor. As credenciais só são usadas pelo backend do codeg nesta máquina — nunca são armazenadas nem enviadas.",
     "intervalTitle": "Atualizar a cada",
     "intervalHint": "Atualiza automaticamente só enquanto a aba Limites ou o resumo da barra de status está visível. O endpoint de limites do Claude tem limite de requisições rígido: no mínimo a cada 15 minutos.",
+    "intervalHintOnDemand": "Sem consultas em segundo plano. Atualiza ao abrir o resumo da barra de status, visitar a página de limites ou clicar em Atualizar; os intervalos mínimos de cada provedor continuam valendo.",
+    "intervalOnDemand": "Sob demanda",
     "intervalOption": "{minutes} min",
     "agentsTitle": "Por agente",
     "agentsHint": "Para um agente desativado, as credenciais não são lidas nem os limites verificados.",

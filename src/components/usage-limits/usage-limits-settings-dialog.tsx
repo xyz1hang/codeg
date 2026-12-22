@@ -24,15 +24,16 @@ import { Switch } from "@/components/ui/switch"
 import { usageLimitsSaveSettings } from "@/lib/api"
 import { toErrorMessage } from "@/lib/app-error"
 import { getAgentLabel } from "@/lib/custom-agents"
-import type {
-  AgentUsageRow,
-  UsageLimitsSettings,
-  UsageLimitsSnapshot,
+import {
+  USAGE_LIMITS_ON_DEMAND_INTERVAL_MINS,
+  type AgentUsageRow,
+  type UsageLimitsSettings,
+  type UsageLimitsSnapshot,
 } from "@/lib/types"
 import { useUsageLimitsStore } from "@/stores/usage-limits-store"
 import { useNotApplicableText } from "./not-applicable"
 
-const INTERVALS = [5, 10, 15, 30] as const
+const INTERVALS = [USAGE_LIMITS_ON_DEMAND_INTERVAL_MINS, 5, 10, 15, 30] as const
 
 /**
  * The limits page's settings, in a dialog on the page (prototype ⑤): the
@@ -109,7 +110,14 @@ export function UsageLimitsSettingsDialog({
               aria-label={t("masterTitle")}
             />
           </SettingRow>
-          <SettingRow title={t("intervalTitle")} hint={t("intervalHint")}>
+          <SettingRow
+            title={t("intervalTitle")}
+            hint={
+              settings.interval_mins === USAGE_LIMITS_ON_DEMAND_INTERVAL_MINS
+                ? t("intervalHintOnDemand")
+                : t("intervalHint")
+            }
+          >
             <Select
               value={String(settings.interval_mins)}
               disabled={!settings.enabled}
@@ -118,7 +126,7 @@ export function UsageLimitsSettingsDialog({
               }
             >
               <SelectTrigger
-                className="h-8 w-28"
+                className="h-8 w-36"
                 aria-label={t("intervalTitle")}
               >
                 <SelectValue />
@@ -126,7 +134,9 @@ export function UsageLimitsSettingsDialog({
               <SelectContent>
                 {INTERVALS.map((mins) => (
                   <SelectItem key={mins} value={String(mins)}>
-                    {t("intervalOption", { minutes: mins })}
+                    {mins === USAGE_LIMITS_ON_DEMAND_INTERVAL_MINS
+                      ? t("intervalOnDemand")
+                      : t("intervalOption", { minutes: mins })}
                   </SelectItem>
                 ))}
               </SelectContent>

@@ -11,7 +11,10 @@ import {
 } from "@/components/ui/popover"
 import { useWorkbenchRoute } from "@/contexts/workbench-route-context"
 import { useAcpAgents } from "@/hooks/use-acp-agents"
-import { AGENT_DISPLAY_ORDER } from "@/lib/types"
+import {
+  AGENT_DISPLAY_ORDER,
+  USAGE_LIMITS_ON_DEMAND_INTERVAL_MINS,
+} from "@/lib/types"
 import {
   figuresOf,
   headlineWindows,
@@ -65,6 +68,7 @@ export function UsageLimitsStatusSummary() {
   const locale = useLocale()
   const snapshot = useUsageLimitsStore((s) => s.snapshot)
   const ensure = useUsageLimitsStore((s) => s.ensure)
+  const requestRefresh = useUsageLimitsStore((s) => s.requestRefresh)
   const watch = useUsageLimitsStore((s) => s.watch)
   const readout = useUsageViewPrefs((s) => s.readout)
   const { setRoute } = useWorkbenchRoute()
@@ -75,13 +79,18 @@ export function UsageLimitsStatusSummary() {
   const now = useNow(30_000)
   const { refresh, isPending } = useUsageLimitsRefresh()
 
-  // Watched whenever the summary is switched on, accounts or not: the
-  // backend's look for logins rides on the same ask, so one signed in later
-  // still turns up.
+  // Shown whenever limit checks and the summary are switched on. Periodic
+  // polling runs only when an interval > 0 is selected; in on-demand mode
+  // (`interval_mins === 0`), cached and passively reported figures still show
+  // via `ensure()`, and opening the popover triggers a refresh.
   const on =
     snapshot !== null &&
     snapshot.settings.enabled &&
     snapshot.settings.status_bar
+  const onDemand =
+    on &&
+    snapshot.settings.interval_mins === USAGE_LIMITS_ON_DEMAND_INTERVAL_MINS
+  const autoPoll = on && !onDemand
 
   // Until a first snapshot arrives (the backend may not answer at once), ask
   // again now and then; reading a snapshot reads no limits.
@@ -92,7 +101,7 @@ export function UsageLimitsStatusSummary() {
     const id = window.setInterval(ensure, 60_000)
     return () => window.clearInterval(id)
   }, [ensure, loaded])
-  useEffect(() => (on ? watch() : undefined), [on, watch])
+  useEffect(() => (autoPoll ? watch() : undefined), [autoPoll, watch])
 
   // The agents' own order, as the new-conversation page lists them; the
   // built-in order until that list arrives.
@@ -152,8 +161,15 @@ export function UsageLimitsStatusSummary() {
     .sort()
   const lastUpdate = updates[updates.length - 1]
 
+  const handleOpenChange = (nextOpen: boolean) => {
+    setOpen(nextOpen)
+    if (nextOpen && onDemand) {
+      requestRefresh()
+    }
+  }
+
   return (
-    <Popover open={open} onOpenChange={setOpen}>
+    <Popover open={open} onOpenChange={handleOpenChange}>
       <PopoverTrigger asChild>
         <button
           type="button"

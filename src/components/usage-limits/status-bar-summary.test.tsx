@@ -408,4 +408,89 @@ describe("UsageLimitsStatusSummary", () => {
       })
     )
   })
+
+  it("shows cached and passively updated figures without polling in on-demand mode, and refreshes when opened", async () => {
+    const onDemandSnap: UsageLimitsSnapshot = {
+      ...snapshotWith(true),
+      settings: {
+        ...snapshotWith(true).settings,
+        interval_mins: 0,
+      },
+    }
+    h.snapshot.mockResolvedValue(onDemandSnap)
+    h.refresh.mockResolvedValue(onDemandSnap)
+
+    renderSummary()
+    const summary = await screen.findByTestId("usage-limits-status-summary")
+    await waitFor(() =>
+      expect(
+        screen
+          .getAllByTestId("usage-limits-summary-item")
+          .map((item) => item.textContent?.match(/\d+%/)?.[0])
+      ).toEqual(["92%", "71%", "12%"])
+    )
+    // On-demand mode does not start background polling.
+    expect(h.refresh).not.toHaveBeenCalled()
+
+    // Passively reported session usage still updates the status bar.
+    useUsageLimitsStore.getState().offer({
+      ...onDemandSnap,
+      revision: 2,
+      reports: [
+        {
+          ...onDemandSnap.reports[0],
+          live_at: new Date().toISOString(),
+          state: {
+            kind: "available",
+            windows: [win("five_hour", 95), win("weekly", 41)],
+            balances: [],
+            reset_credits: null,
+          },
+        },
+        onDemandSnap.reports[1],
+        onDemandSnap.reports[2],
+      ],
+    })
+    await waitFor(() =>
+      expect(
+        screen
+          .getAllByTestId("usage-limits-summary-item")
+          .map((item) => item.textContent?.match(/\d+%/)?.[0])
+      ).toEqual(["95%", "71%", "12%"])
+    )
+    expect(h.refresh).not.toHaveBeenCalled()
+
+    // Clicking to open the popover triggers an on-demand refresh.
+    await userEvent.click(summary)
+    await waitFor(() => expect(h.refresh).toHaveBeenCalledTimes(1))
+    expect(h.refresh).toHaveBeenCalledWith()
+
+    // Closing the popover does not trigger another refresh.
+    await userEvent.click(summary)
+    expect(h.refresh).toHaveBeenCalledTimes(1)
+  })
+
+  it("does not schedule a periodic refresh interval in on-demand mode", async () => {
+    const setIntervalSpy = vi.spyOn(window, "setInterval")
+    const onDemandSnap: UsageLimitsSnapshot = {
+      ...snapshotWith(true),
+      settings: {
+        ...snapshotWith(true).settings,
+        interval_mins: 0,
+      },
+    }
+    useUsageLimitsStore.setState({ snapshot: onDemandSnap })
+    h.snapshot.mockResolvedValue(onDemandSnap)
+    h.refresh.mockResolvedValue(onDemandSnap)
+
+    renderSummary()
+    await screen.findByTestId("usage-limits-status-summary")
+    expect(h.refresh).not.toHaveBeenCalled()
+    // Only `useNow(30_000)` ticks locally — no 60 s `watch()` refresh ticker.
+    const watchCalls = setIntervalSpy.mock.calls.filter(
+      ([, delay]) => delay === 60_000
+    )
+    expect(watchCalls).toHaveLength(0)
+    setIntervalSpy.mockRestore()
+  })
 })

@@ -7,7 +7,7 @@ use crate::db::service::app_metadata_service;
 use super::model::UsageLimitsSettings;
 
 const KEY: &str = "usage_limits_settings";
-/// The intervals the settings offer.
+/// The periodic intervals the settings offer, in minutes.
 pub const INTERVALS: [u32; 4] = [5, 10, 15, 30];
 
 pub async fn load(conn: &DatabaseConnection) -> UsageLimitsSettings {
@@ -29,9 +29,10 @@ pub async fn save(
     Ok(settings)
 }
 
-/// An interval off the list falls to the nearest one; agents appear once.
+/// Keeps `0` (on-demand) as is; any other interval off the list falls to the
+/// nearest periodic one; agents appear once.
 pub fn normalize(mut settings: UsageLimitsSettings) -> UsageLimitsSettings {
-    if !INTERVALS.contains(&settings.interval_mins) {
+    if !settings.is_on_demand() && !INTERVALS.contains(&settings.interval_mins) {
         settings.interval_mins = *INTERVALS
             .iter()
             .min_by_key(|choice| choice.abs_diff(settings.interval_mins))
@@ -56,8 +57,9 @@ mod tests {
             })
             .interval_mins
         };
+        assert_eq!(snap(0), 0);
+        assert_eq!(snap(1), 5);
         assert_eq!(snap(10), 10);
-        assert_eq!(snap(0), 5);
         assert_eq!(snap(14), 15);
         assert_eq!(snap(600), 30);
         let settings = normalize(UsageLimitsSettings {
@@ -68,6 +70,15 @@ mod tests {
             settings.disabled_agents,
             vec![AgentType::ClaudeCode, AgentType::Codex]
         );
+    }
+
+    #[test]
+    fn on_demand_round_trips_through_json() {
+        let raw = r#"{"enabled":true,"interval_mins":0,"disabled_agents":[],"status_bar":true}"#;
+        let parsed: UsageLimitsSettings = serde_json::from_str(raw).unwrap();
+        let normalized = normalize(parsed);
+        assert!(normalized.is_on_demand());
+        assert_eq!(normalized.interval_mins, 0);
     }
 
     #[test]

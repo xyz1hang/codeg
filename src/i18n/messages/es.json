@@ -14293,6 +14293,8 @@
     "masterHint": "Lee las sesiones que los agentes guardan en este equipo y pregunta los límites a cada proveedor. Las credenciales solo las usa el backend de codeg en este equipo: nunca se guardan ni se suben.",
     "intervalTitle": "Actualizar cada",
     "intervalHint": "Solo se actualiza automáticamente mientras la pestaña Límites o el resumen de la barra de estado están a la vista. El endpoint de límites de Claude tiene un límite de peticiones estricto: como mínimo cada 15 minutos.",
+    "intervalHintOnDemand": "Sin sondeo en segundo plano. Se actualiza al abrir el resumen de la barra de estado, visitar la página de límites o pulsar Actualizar; se siguen respetando los tiempos de espera del proveedor.",
+    "intervalOnDemand": "Bajo demanda",
     "intervalOption": "{minutes} min",
     "agentsTitle": "Por agente",
     "agentsHint": "De un agente desactivado no se leen credenciales ni se consultan límites.",

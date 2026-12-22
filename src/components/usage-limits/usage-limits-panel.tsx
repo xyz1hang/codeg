@@ -9,7 +9,10 @@ import { SegmentedFilter } from "@/components/token-usage/token-usage-filters"
 import { Button } from "@/components/ui/button"
 import { useAcpAgents } from "@/hooks/use-acp-agents"
 import { getAgentLabel } from "@/lib/custom-agents"
-import type { AgentUsageRow } from "@/lib/types"
+import {
+  USAGE_LIMITS_ON_DEMAND_INTERVAL_MINS,
+  type AgentUsageRow,
+} from "@/lib/types"
 import { sortReports, timeAgo } from "@/lib/usage-limits/format"
 import { useNow } from "@/lib/usage-limits/use-now"
 import { useUsageViewPrefs } from "@/lib/usage-limits/view-prefs"
@@ -31,6 +34,8 @@ export function UsageLimitsPanel() {
   const t = useTranslations("UsageLimits")
   const locale = useLocale()
   const snapshot = useUsageLimitsStore((s) => s.snapshot)
+  const ensure = useUsageLimitsStore((s) => s.ensure)
+  const requestRefresh = useUsageLimitsStore((s) => s.requestRefresh)
   const watch = useUsageLimitsStore((s) => s.watch)
   const readout = useUsageViewPrefs((s) => s.readout)
   const setReadout = useUsageViewPrefs((s) => s.setReadout)
@@ -39,7 +44,27 @@ export function UsageLimitsPanel() {
   const [settingsOpen, setSettingsOpen] = useState(false)
   const now = useNow(30_000)
 
-  useEffect(() => watch(), [watch])
+  const shouldRefreshOnVisit = snapshot?.settings.enabled !== false
+  const autoPoll =
+    snapshot !== null &&
+    snapshot.settings.enabled &&
+    snapshot.settings.interval_mins !== USAGE_LIMITS_ON_DEMAND_INTERVAL_MINS
+
+  // Opening the page ensures the snapshot is loaded and triggers one refresh
+  // (also when re-enabled here); backend cooldowns and gates still apply.
+  useEffect(() => {
+    ensure()
+    if (shouldRefreshOnVisit) {
+      requestRefresh()
+    }
+  }, [ensure, shouldRefreshOnVisit, requestRefresh])
+
+  // Only keep the continuous polling loop running when a periodic interval is
+  // selected; on-demand mode refreshes on visit / popover open / manual click.
+  useEffect(
+    () => (autoPoll ? watch({ immediate: false }) : undefined),
+    [autoPoll, watch]
+  )
 
   const { refresh, isPending } = useUsageLimitsRefresh()
 

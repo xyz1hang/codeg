@@ -5890,8 +5890,12 @@ export interface AgentUsageRow {
   status: AgentUsageStatus
 }
 
+/** Sentinel `interval_mins` value for on-demand refresh (no background polling). */
+export const USAGE_LIMITS_ON_DEMAND_INTERVAL_MINS = 0
+
 export interface UsageLimitsSettings {
   enabled: boolean
+  /** Auto-refresh interval in minutes (`5 | 10 | 15 | 30`), or `0` for on-demand only. */
   interval_mins: number
   disabled_agents: AgentType[]
   /** The tightest windows in the status bar. */

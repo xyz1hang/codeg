@@ -308,13 +308,29 @@ pub struct AgentUsageRow {
 pub struct UsageLimitsSettings {
     /// Master switch.
     pub enabled: bool,
-    /// Auto-refresh interval (5 / 10 / 15 / 30). Claude never goes below 15.
+    /// Auto-refresh interval in minutes (5 / 10 / 15 / 30), or `0` for
+    /// on-demand only (no continuous background polling). Claude auto-refresh
+    /// never goes below 15.
     pub interval_mins: u32,
     /// Agents whose credentials are not to be read.
     pub disabled_agents: Vec<AgentType>,
-    /// The tightest windows in the status bar (plan §9.2). While it shows,
-    /// it is someone looking: the figures refresh as on the page.
+    /// The tightest windows in the status bar (plan §9.2). While it shows
+    /// with a periodic interval, it is someone looking: the figures refresh
+    /// as on the page. In on-demand mode it only displays cached/passive
+    /// figures until opened.
     pub status_bar: bool,
+}
+
+impl UsageLimitsSettings {
+    /// Sentinel value for [`Self::interval_mins`] indicating on-demand refresh
+    /// only (no background polling loop).
+    pub const ON_DEMAND_INTERVAL_MINS: u32 = 0;
+
+    /// Whether periodic background polling is disabled in favor of refreshing
+    /// only when the user opens a usage surface or clicks refresh.
+    pub fn is_on_demand(&self) -> bool {
+        self.interval_mins == Self::ON_DEMAND_INTERVAL_MINS
+    }
 }
 
 impl Default for UsageLimitsSettings {

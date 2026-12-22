@@ -3,7 +3,10 @@ import { create } from "zustand"
 import { usageLimitsRefresh, usageLimitsSnapshot } from "@/lib/api"
 import { subscribe } from "@/lib/platform"
 import type { UnsubscribeFn } from "@/lib/transport/types"
-import type { UsageLimitsSnapshot } from "@/lib/types"
+import {
+  USAGE_LIMITS_ON_DEMAND_INTERVAL_MINS,
+  type UsageLimitsSnapshot,
+} from "@/lib/types"
 import { registerBackendScopedStoreReset } from "./backend-scoped-store-reset"
 
 export const USAGE_LIMITS_UPDATED_EVENT = "usage-limits://updated"
@@ -31,20 +34,23 @@ export function isNewerSnapshot(
  * newer one.
  *
  * Listening starts with the first reader and lasts for the window's life: the
- * event only fires while something reads or a Claude session reports.
+ * event only fires while something reads or a Claude/Codex session reports.
  *
- * Reads happen only while someone looks (plan §7): the limits tab and the
- * status bar summary each `watch()` while on screen, and while any does, the
- * backend is asked once a minute — once, however many watch — and reads
- * whatever is due.
+ * Reads happen only while someone looks (plan §7): with a periodic interval,
+ * the limits page and the status bar summary each `watch()` while on screen,
+ * asking once a minute — once, however many watch — for whatever is due. In
+ * on-demand mode (`interval_mins === 0`), no periodic ticker runs; opening the
+ * status bar popover or the limits page calls `requestRefresh()` once.
  */
 interface UsageLimitsState {
   snapshot: UsageLimitsSnapshot | null
   offer: (snapshot: UsageLimitsSnapshot) => void
   /** Fetch the snapshot once and start listening, if not already. */
   ensure: () => void
-  /** Ask for due reads now and every minute until the returned stop. */
-  watch: () => () => void
+  /** Ask the backend once for due reads (respecting cooldowns and gates). */
+  requestRefresh: () => void
+  /** Ask for due reads on the periodic interval until the returned stop. */
+  watch: (options?: { immediate?: boolean }) => () => void
 }
 
 let listening: Promise<UnsubscribeFn> | null = null
@@ -58,6 +64,16 @@ function askForDueReads() {
   usageLimitsRefresh()
     .then((next) => useUsageLimitsStore.getState().offer(next))
     .catch(() => {})
+}
+
+function tickDueReads() {
+  if (
+    useUsageLimitsStore.getState().snapshot?.settings.interval_mins ===
+    USAGE_LIMITS_ON_DEMAND_INTERVAL_MINS
+  ) {
+    return
+  }
+  askForDueReads()
 }
 
 export const useUsageLimitsStore = create<UsageLimitsState>((set, get) => ({
@@ -81,13 +97,19 @@ export const useUsageLimitsStore = create<UsageLimitsState>((set, get) => ({
         loading = false
       })
   },
-  watch: () => {
+  requestRefresh: () => {
+    get().ensure()
+    askForDueReads()
+  },
+  watch: (options) => {
     get().ensure()
     watchers += 1
-    // A new look asks at once; the backend skips what is not due.
-    askForDueReads()
+    if (options?.immediate !== false) {
+      // A new look asks at once; the backend skips what is not due.
+      askForDueReads()
+    }
     if (ticker === null)
-      ticker = window.setInterval(askForDueReads, WATCH_TICK_MS)
+      ticker = window.setInterval(tickDueReads, WATCH_TICK_MS)
     let stopped = false
     return () => {
       if (stopped) return

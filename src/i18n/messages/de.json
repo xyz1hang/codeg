@@ -14293,6 +14293,8 @@
     "masterHint": "Liest die Anmeldungen, die die Agenten auf diesem Rechner ablegen, und fragt jeden Anbieter nach den Limits. Anmeldedaten verwendet nur das codeg-Backend auf diesem Rechner – sie werden weder gespeichert noch hochgeladen.",
     "intervalTitle": "Aktualisieren alle",
     "intervalHint": "Aktualisiert nur automatisch, solange der Tab „Limits“ oder die Zusammenfassung in der Statusleiste sichtbar ist. Der Limit-Endpunkt von Claude ist streng begrenzt: höchstens alle 15 Minuten.",
+    "intervalHintOnDemand": "Keine Hintergrundabfragen. Aktualisiert nur beim Öffnen der Statusleisten-Zusammenfassung, der Limits-Seite oder per Klick auf Aktualisieren; Anbieter-Abklingzeiten gelten weiterhin.",
+    "intervalOnDemand": "Bei Bedarf",
     "intervalOption": "{minutes} Min.",
     "agentsTitle": "Pro Agent",
     "agentsHint": "Bei einem ausgeschalteten Agenten werden weder Anmeldedaten gelesen noch Limits geprüft.",

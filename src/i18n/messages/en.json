@@ -14293,6 +14293,8 @@
     "masterHint": "Reads the sign-ins the agents keep on this machine and asks each vendor for the limits. Credentials are only used by codeg's backend on this machine — never stored or uploaded.",
     "intervalTitle": "Refresh every",
     "intervalHint": "Only while the limits page or the status bar summary is on screen. Claude's endpoint is strictly rate limited, so it refreshes every 15 minutes at most.",
+    "intervalHintOnDemand": "No background polling. Refreshes when you open the status bar summary, visit the limits page, or press Refresh; provider cooldowns still apply.",
+    "intervalOnDemand": "On demand",
     "intervalOption": "{minutes} min",
     "agentsTitle": "Per agent",
     "agentsHint": "An agent turned off has neither its credentials read nor its limits checked.",

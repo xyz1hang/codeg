@@ -14293,6 +14293,8 @@
     "masterHint": "讀取本機各 agent 已登入的憑證，向對應廠商查詢額度。憑證只在本機後端使用，不儲存、不上傳。",
     "intervalTitle": "自動重新整理間隔",
     "intervalHint": "只在額度頁或狀態列摘要可見時自動重新整理。Claude 的額度介面限流嚴格，最短 15 分鐘。",
+    "intervalHintOnDemand": "不進行背景輪詢。僅在開啟狀態列摘要、前往額度頁或點擊重新整理時更新，仍遵守各服務商的最短冷卻時間。",
+    "intervalOnDemand": "按需重新整理",
     "intervalOption": "{minutes} 分鐘",
     "agentsTitle": "依 agent",
     "agentsHint": "關掉的 agent 不讀它的憑證，也不查它的額度。",

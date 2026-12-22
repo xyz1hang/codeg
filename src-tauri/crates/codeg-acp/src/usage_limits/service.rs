@@ -533,6 +533,10 @@ async fn disk_facts(agent: AgentType, env: &EffectiveEnv) -> DiskFacts {
 
 // ─── State changes (pure, so the tests can drive them) ──────────────────
 
+/// How long between periodic reads — and the ceiling on exponential backoff
+/// for non-429 failures. In on-demand mode (`interval_mins == 0`), periodic
+/// schedules do not apply (`due` checks `is_on_demand`), while this still
+/// bounds non-429 failure backoff (5 min, or 15 min for Claude).
 fn interval(settings: &UsageLimitsSettings, target: &Target) -> Duration {
     let mins = settings.interval_mins.max(5);
     let mins = if target.is_claude() {
@@ -594,6 +598,13 @@ pub(in crate::usage_limits) fn sync_entries(state: &mut State, found: Vec<Discov
 
 /// Whether `entry` should be read now. `manual` skips only the schedule —
 /// never the minimum interval or a wait (plan §7).
+///
+/// In on-demand mode (`settings.is_on_demand()`), there is no periodic polling
+/// loop; non-manual refreshes are only triggered when the user opens a usage
+/// surface (status-bar popover, limits page, composer popover). Auto sources
+/// are therefore due whenever their minimum interval and backoff allow, while
+/// `RefreshMode::Manual` sources (e.g. Antigravity) still require an explicit
+/// `manual` refresh.
 fn due(entry: &Entry, settings: &UsageLimitsSettings, now: DateTime<Utc>, manual: bool) -> bool {
     if !entry.listed
         || entry.report.fetching
@@ -606,6 +617,9 @@ fn due(entry: &Entry, settings: &UsageLimitsSettings, now: DateTime<Utc>, manual
     }
     if entry.report.refresh == RefreshMode::Manual {
         return false;
+    }
+    if settings.is_on_demand() {
+        return true;
     }
     match entry.report.succeeded_at {
         Some(at) => now - at >= interval(settings, &entry.target),
@@ -1496,6 +1510,62 @@ mod tests {
         entry.report.refresh = RefreshMode::Manual;
         assert!(!due(&entry, &settings, at(0), false));
         assert!(due(&entry, &settings, at(0), true));
+    }
+
+    #[test]
+    fn on_demand_mode_refreshes_auto_sources_after_min_interval_and_respects_manual_and_backoff() {
+        let settings = UsageLimitsSettings {
+            interval_mins: UsageLimitsSettings::ON_DEMAND_INTERVAL_MINS,
+            ..UsageLimitsSettings::default()
+        };
+        assert!(settings.is_on_demand());
+
+        // Codex (auto): due immediately on first check, then gated by 60 s
+        // minimum interval instead of waiting for a periodic schedule.
+        let mut codex = codex_entry();
+        assert!(due(&codex, &settings, at(0), false));
+        codex.gate.started(at(0));
+        apply_attempt(&mut codex, ok(Some("acc"), 10.0), &settings, at(0));
+        assert!(!due(&codex, &settings, at(59), false));
+        assert!(due(&codex, &settings, at(60), false));
+
+        // Failure backoff still caps cleanly in on-demand mode (5 min cap).
+        for _ in 0..10 {
+            apply_attempt(&mut codex, failed(Some("acc")), &settings, at(60));
+        }
+        assert_eq!(codex.report.retry_at, Some(at(60 + 300)));
+        assert!(!due(&codex, &settings, at(359), false));
+        assert!(due(&codex, &settings, at(360), false));
+
+        // Claude (auto): gated by its strict 5-min minimum interval (not
+        // blocked for 15 min) and still honors the 429 ladder.
+        let mut claude = claude_entry();
+        claude.gate.started(at(0));
+        apply_attempt(&mut claude, ok(Some("acc"), 20.0), &settings, at(0));
+        assert!(!due(&claude, &settings, at(299), false));
+        assert!(due(&claude, &settings, at(300), false));
+
+        let rate_limited = Attempt {
+            fingerprint: Some("acc".into()),
+            result: Err(Failure {
+                problem: UsageProblem::Failed {
+                    message: "rate limited".into(),
+                },
+                retry_after_secs: 0,
+                claude_rate_limited: true,
+            }),
+        };
+        claude.gate.started(at(300));
+        apply_attempt(&mut claude, rate_limited, &settings, at(300));
+        assert!(!due(&claude, &settings, at(599), false));
+        assert!(due(&claude, &settings, at(600), false));
+
+        // Antigravity (RefreshMode::Manual): still never refreshed unless
+        // `manual == true`.
+        let mut manual_source = codex_entry();
+        manual_source.report.refresh = RefreshMode::Manual;
+        assert!(!due(&manual_source, &settings, at(0), false));
+        assert!(due(&manual_source, &settings, at(0), true));
     }
 
     #[test]

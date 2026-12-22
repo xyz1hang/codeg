@@ -14293,6 +14293,8 @@
     "masterHint": "Lit les connexions que les agents gardent sur cette machine et demande les limites à chaque fournisseur. Les identifiants ne servent qu’au backend de codeg sur cette machine : ni enregistrés ni envoyés.",
     "intervalTitle": "Actualiser toutes les",
     "intervalHint": "Actualisation automatique uniquement quand l’onglet Limites ou le résumé de la barre d’état est visible. L’endpoint de limites de Claude est strictement limité : au plus toutes les 15 minutes.",
+    "intervalHintOnDemand": "Aucune interrogation en arrière-plan. Actualise uniquement à l’ouverture du résumé de la barre d’état, de la page Limites ou en cliquant sur Actualiser ; les délais minimaux des fournisseurs restent respectés.",
+    "intervalOnDemand": "À la demande",
     "intervalOption": "{minutes} min",
     "agentsTitle": "Par agent",
     "agentsHint": "Pour un agent désactivé, ni ses identifiants ne sont lus ni ses limites vérifiées.",
