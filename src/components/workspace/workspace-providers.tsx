@@ -53,6 +53,8 @@ import { CommandPaletteHost } from "@/components/extensions/command-palette"
 import { WorkspaceOpenFolderListener } from "@/components/workspace/workspace-open-folder-listener"
 import { WorkbenchRouteConversationSync } from "@/components/workspace/workbench-route-conversation-sync"
 import { PersonalAgentOpenBridge } from "@/components/personal-agent/open-bridge"
+import { useSessionLinkOpener } from "@/components/personal-agent/session-link"
+import { SessionLinkOpenerContext } from "@/components/ai-elements/session-link-opener"
 import { WorkspaceRestoreNotices } from "@/components/workspace/workspace-restore-notices"
 import { HeavyPluginsWarmup } from "@/components/ai-elements/heavy-plugins-warmup"
 
@@ -73,6 +75,22 @@ function TabKeysSync() {
     registerOpenTabKeys(keys)
   }, [keys, registerOpenTabKeys])
   return null
+}
+
+/** Provides `SessionLinkOpenerContext` across all workspace routes so
+ *  `codeg://session/<id>` links in regular workspace chats open their
+ *  conversation tab directly instead of rendering as inert badges. */
+export function WorkspaceSessionLinkProvider({
+  children,
+}: {
+  children: React.ReactNode
+}) {
+  const openSession = useSessionLinkOpener()
+  return (
+    <SessionLinkOpenerContext.Provider value={openSession}>
+      {children}
+    </SessionLinkOpenerContext.Provider>
+  )
 }
 
 export type TabSync = "server" | "local"
@@ -199,7 +217,9 @@ function WorkspaceProviderTree({
                                               "Experimental: Extensions" is off. */}
                                           <ExtensionUiEvents />
                                           <CommandPaletteHost />
-                                          {children}
+                                          <WorkspaceSessionLinkProvider>
+                                            {children}
+                                          </WorkspaceSessionLinkProvider>
                                         </WorkbenchRouteProvider>
                                       </PersonalAgentViewScope>
                                     </PersonalAgentProvider>
