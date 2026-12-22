@@ -795,8 +795,9 @@ impl CliRunService {
         }
 
         // Depth and policy ceiling come from the caller's own record.
-        let (depth, policy, narrowed_from) =
-            self.nesting(req.caller.as_deref(), req.permissions).await?;
+        let (depth, policy, narrowed_from) = self
+            .nesting(req.caller.as_deref(), req.permissions, req.open)
+            .await?;
 
         if agent_type == AgentType::Kiro
             && (req.effort.is_some()
@@ -1310,6 +1311,7 @@ impl CliRunService {
         &self,
         caller: Option<&str>,
         requested: PermissionPolicy,
+        open: bool,
     ) -> Result<(u8, PermissionPolicy, Option<PermissionPolicy>), CliError> {
         let Some(caller) = caller.filter(|c| !c.is_empty()) else {
             return Ok((0, requested, None));
@@ -1321,9 +1323,21 @@ impl CliRunService {
         };
         let Some(tag) = tag else {
             // Started from a session a person or an automation drives: that
-            // command already passed its own permission check.
-            return Ok((1, requested, None));
+            // command already passed its own permission check. Interactive
+            // launches (`--open --permissions wait`) stay at depth 0 so
+            // chained handoffs do not hit `nested_too_deep`.
+            let depth = if open && requested == PermissionPolicy::Wait {
+                0
+            } else {
+                1
+            };
+            return Ok((depth, requested, None));
         };
+        let policy = requested.narrowed_to(tag.policy);
+        let narrowed = (policy != requested).then_some(requested);
+        if open && tag.policy == PermissionPolicy::Wait && policy == PermissionPolicy::Wait {
+            return Ok((0, policy, narrowed));
+        }
         let depth = tag.depth.saturating_add(1);
         if depth > MAX_DEPTH {
             return Err(CliError::usage(
@@ -1332,8 +1346,6 @@ impl CliRunService {
                  deep at most",
             ));
         }
-        let policy = requested.narrowed_to(tag.policy);
-        let narrowed = (policy != requested).then_some(requested);
         Ok((depth, policy, narrowed))
     }
 
@@ -4807,6 +4819,194 @@ mod tests {
         let spawned_before = h.launcher.spawned.lock().unwrap().len();
         let err = h.svc.start(req).await.expect_err("too deep");
         assert_eq!(err.body.error.code, "nested_too_deep");
+        assert_eq!(h.launcher.spawned.lock().unwrap().len(), spawned_before);
+    }
+
+    struct NoopOpener;
+    impl SessionOpener for NoopOpener {
+        fn open_conversation(&self, _conversation_id: i32) {}
+    }
+
+    #[tokio::test]
+    async fn interactive_wait_handoffs_stay_at_depth_zero_across_chains() {
+        let h = Harness::new().await;
+        h.svc.set_opener(Arc::new(NoopOpener));
+        h.manager
+            .insert_test_connection("ui-caller", AgentType::ClaudeCode, None, EventEmitter::Noop)
+            .await;
+
+        // UI caller -> interactive Wait handoff #1 stays at depth 0.
+        let run1 = h.svc.reserve().unwrap().run_id;
+        let mut req1 = h.request(&run1, PermissionPolicy::Wait);
+        req1.caller = Some("ui-caller".into());
+        req1.open = true;
+        let s1 = h.svc.start(req1).await.expect("handoff 1 starts");
+        let tag1 = h
+            .state(&s1.connection_id)
+            .await
+            .read()
+            .await
+            .cli_run
+            .clone()
+            .unwrap();
+        assert_eq!((tag1.policy, tag1.depth), (PermissionPolicy::Wait, 0));
+
+        // Chained interactive Wait handoff #2 and #3 also stay at depth 0.
+        let run2 = h.svc.reserve().unwrap().run_id;
+        let mut req2 = h.request(&run2, PermissionPolicy::Wait);
+        req2.caller = Some(s1.connection_id.clone());
+        req2.open = true;
+        let s2 = h.svc.start(req2).await.expect("handoff 2 starts");
+        let tag2 = h
+            .state(&s2.connection_id)
+            .await
+            .read()
+            .await
+            .cli_run
+            .clone()
+            .unwrap();
+        assert_eq!((tag2.policy, tag2.depth), (PermissionPolicy::Wait, 0));
+
+        let run3 = h.svc.reserve().unwrap().run_id;
+        let mut req3 = h.request(&run3, PermissionPolicy::Wait);
+        req3.caller = Some(s2.connection_id.clone());
+        req3.open = true;
+        let s3 = h.svc.start(req3).await.expect("handoff 3 starts");
+        let tag3 = h
+            .state(&s3.connection_id)
+            .await
+            .read()
+            .await
+            .cli_run
+            .clone()
+            .unwrap();
+        assert_eq!((tag3.policy, tag3.depth), (PermissionPolicy::Wait, 0));
+
+        // Interactive Wait from a depth-1 Wait caller resets to depth 0, and
+        // wider policy requests are still narrowed to Wait.
+        h.manager
+            .insert_test_connection(
+                "wait-depth-1",
+                AgentType::ClaudeCode,
+                None,
+                EventEmitter::Noop,
+            )
+            .await;
+        h.state("wait-depth-1").await.write().await.cli_run = Some(CliRunTag {
+            run_id: "wait-1".into(),
+            policy: PermissionPolicy::Wait,
+            depth: 1,
+        });
+        let run4 = h.svc.reserve().unwrap().run_id;
+        let mut req4 = h.request(&run4, PermissionPolicy::Allow);
+        req4.caller = Some("wait-depth-1".into());
+        req4.open = true;
+        let s4 = h.svc.start(req4).await.expect("narrowed interactive handoff starts");
+        let tag4 = h
+            .state(&s4.connection_id)
+            .await
+            .read()
+            .await
+            .cli_run
+            .clone()
+            .unwrap();
+        assert_eq!((tag4.policy, tag4.depth), (PermissionPolicy::Wait, 0));
+        h.emit(&s4.connection_id, turn_complete("end_turn")).await;
+        let events = h.drain(&run4).await;
+        assert!(events.iter().any(|e| matches!(
+            &e.body,
+            EventBody::Notice { title, .. } if title == "--permissions allow narrowed to wait"
+        )));
+    }
+
+    #[tokio::test]
+    async fn headless_and_non_wait_runs_still_enforce_max_depth() {
+        let h = Harness::new().await;
+        h.svc.set_opener(Arc::new(NoopOpener));
+        h.manager
+            .insert_test_connection("ui-caller", AgentType::ClaudeCode, None, EventEmitter::Noop)
+            .await;
+
+        // Headless Wait from UI caller gets depth 1.
+        let r1 = h.svc.reserve().unwrap().run_id;
+        let mut req1 = h.request(&r1, PermissionPolicy::Wait);
+        req1.caller = Some("ui-caller".into());
+        req1.open = false;
+        let s1 = h.svc.start(req1).await.expect("headless wait starts");
+        let tag1 = h
+            .state(&s1.connection_id)
+            .await
+            .read()
+            .await
+            .cli_run
+            .clone()
+            .unwrap();
+        assert_eq!((tag1.policy, tag1.depth), (PermissionPolicy::Wait, 1));
+
+        // Open non-Wait from UI caller gets depth 1.
+        let r2 = h.svc.reserve().unwrap().run_id;
+        let mut req2 = h.request(&r2, PermissionPolicy::Deny);
+        req2.caller = Some("ui-caller".into());
+        req2.open = true;
+        let s2 = h.svc.start(req2).await.expect("open deny starts");
+        let tag2 = h
+            .state(&s2.connection_id)
+            .await
+            .read()
+            .await
+            .cli_run
+            .clone()
+            .unwrap();
+        assert_eq!((tag2.policy, tag2.depth), (PermissionPolicy::Deny, 1));
+
+        // Headless Wait from a depth-1 Wait caller is refused.
+        let r3 = h.svc.reserve().unwrap().run_id;
+        let mut req3 = h.request(&r3, PermissionPolicy::Wait);
+        req3.caller = Some(s1.connection_id.clone());
+        req3.open = false;
+        let err3 = h.svc.start(req3).await.expect_err("headless wait too deep");
+        assert_eq!(err3.body.error.code, "nested_too_deep");
+
+        // Open Deny from a depth-1 Wait caller is refused (effective policy is Deny, not Wait).
+        let r4 = h.svc.reserve().unwrap().run_id;
+        let mut req4 = h.request(&r4, PermissionPolicy::Deny);
+        req4.caller = Some(s1.connection_id.clone());
+        req4.open = true;
+        let err4 = h.svc.start(req4).await.expect_err("open deny too deep");
+        assert_eq!(err4.body.error.code, "nested_too_deep");
+
+        // Headless Deny caller at depth 0 launching open Wait still gets depth 1.
+        h.manager
+            .insert_test_connection("deny-0", AgentType::ClaudeCode, None, EventEmitter::Noop)
+            .await;
+        h.state("deny-0").await.write().await.cli_run = Some(CliRunTag {
+            run_id: "deny-outer".into(),
+            policy: PermissionPolicy::Deny,
+            depth: 0,
+        });
+        let r5 = h.svc.reserve().unwrap().run_id;
+        let mut req5 = h.request(&r5, PermissionPolicy::Wait);
+        req5.caller = Some("deny-0".into());
+        req5.open = true;
+        let s5 = h.svc.start(req5).await.expect("depth 1 from deny caller");
+        let tag5 = h
+            .state(&s5.connection_id)
+            .await
+            .read()
+            .await
+            .cli_run
+            .clone()
+            .unwrap();
+        assert_eq!((tag5.policy, tag5.depth), (PermissionPolicy::Wait, 1));
+
+        // Headless Deny caller at depth 1 launching open Wait is still refused.
+        let spawned_before = h.launcher.spawned.lock().unwrap().len();
+        let r6 = h.svc.reserve().unwrap().run_id;
+        let mut req6 = h.request(&r6, PermissionPolicy::Wait);
+        req6.caller = Some(s2.connection_id.clone());
+        req6.open = true;
+        let err6 = h.svc.start(req6).await.expect_err("deny depth 1 too deep");
+        assert_eq!(err6.body.error.code, "nested_too_deep");
         assert_eq!(h.launcher.spawned.lock().unwrap().len(), spawned_before);
     }
 
