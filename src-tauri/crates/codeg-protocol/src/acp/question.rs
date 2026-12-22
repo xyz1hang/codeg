@@ -13,8 +13,10 @@ pub const MAX_QUESTIONS: usize = 4;
 /// meaningful choice; more than four overwhelms the card. Matches Claude Code.
 pub const MIN_OPTIONS: usize = 2;
 pub const MAX_OPTIONS: usize = 4;
-/// Max characters for a question's short `header` chip.
-pub const MAX_HEADER_CHARS: usize = 12;
+/// Max characters for a question's short `header` chip. Raised from 12 to 24
+/// so two-word labels (e.g. "Session handoff") fit without spurious rejections;
+/// multi-question tabs truncate visually if narrow.
+pub const MAX_HEADER_CHARS: usize = 24;
 /// Per-field sanity bound (characters) for every agent/user-supplied free-text
 /// field: the question text, each option label + description, and the free-text
 /// "Other" answer. The full text rides in the broadcast event, the snapshot, and

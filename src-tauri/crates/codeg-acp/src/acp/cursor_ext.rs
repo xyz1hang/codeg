@@ -590,7 +590,13 @@ mod tests {
             }]
         }))
         .unwrap();
-        assert_eq!(parsed[0].spec.header, "Which mode s");
+        assert_eq!(
+            parsed[0].spec.header,
+            "Which mode should I use?"
+                .chars()
+                .take(crate::acp::question::MAX_HEADER_CHARS)
+                .collect::<String>()
+        );
         let titled = parse_cursor_ask_questions(&json!({
             "title": "Need input",
             "questions": [{

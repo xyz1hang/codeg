@@ -5894,6 +5894,63 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn ask_user_question_schema_documents_header_limit_matching_protocol() {
+        use codeg_protocol::acp::question::{MAX_HEADER_CHARS, MAX_OPTIONS, MIN_OPTIONS};
+
+        let resp = unwrap_respond(
+            dispatch_with_features(
+                ASK_ONLY,
+                r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
+            )
+            .await,
+        );
+        let props = &resp.result.unwrap()["tools"][0]["inputSchema"]["properties"]["questions"]
+            ["items"]["properties"];
+        let header = &props["header"];
+        assert_eq!(
+            header["maxLength"].as_u64(),
+            Some(MAX_HEADER_CHARS as u64),
+            "tool_schema.json header.maxLength must match MAX_HEADER_CHARS"
+        );
+        // Hosts such as Antigravity CLI strip JSON Schema maxLength/minItems/maxItems
+        // from LLM declarations while still validating calls against them, so the
+        // prose descriptions must state the bounds explicitly.
+        let header_desc = header["description"].as_str().unwrap_or("");
+        assert!(
+            header_desc.contains(&MAX_HEADER_CHARS.to_string()),
+            "header description must state maxLength ({MAX_HEADER_CHARS}), got {header_desc:?}"
+        );
+        let options_desc = props["options"]["description"].as_str().unwrap_or("");
+        let expected_range = format!("{MIN_OPTIONS}-{MAX_OPTIONS}");
+        assert!(
+            options_desc.contains(&expected_range),
+            "options description must state {expected_range}, got {options_desc:?}"
+        );
+
+        let mut handoff = ask_args();
+        handoff["questions"][0]["header"] = json!("Session handoff");
+        let ok_line = json!({
+            "jsonrpc": "2.0", "id": 43, "method": "tools/call",
+            "params": { "name": "ask_user_question", "arguments": handoff }
+        })
+        .to_string();
+        assert!(matches!(
+            dispatch_with_features(ASK_ONLY, &ok_line).await,
+            LineAction::Spawn(_)
+        ));
+
+        let mut too_long = ask_args();
+        too_long["questions"][0]["header"] = json!("x".repeat(MAX_HEADER_CHARS + 1));
+        let err_line = json!({
+            "jsonrpc": "2.0", "id": 44, "method": "tools/call",
+            "params": { "name": "ask_user_question", "arguments": too_long }
+        })
+        .to_string();
+        let err_resp = unwrap_respond(dispatch_with_features(ASK_ONLY, &err_line).await);
+        assert_eq!(err_resp.error.unwrap().code, -32602);
+    }
+
     fn ask_args() -> Value {
         json!({
             "questions": [{

@@ -162,8 +162,8 @@
               },
               "header": {
                 "type": "string",
-                "maxLength": 12,
-                "description": "Chip label, e.g. 'Approach'."
+                "maxLength": 24,
+                "description": "Short chip label (max 24 chars), e.g. 'Approach'."
               },
               "multiSelect": {
                 "type": "boolean"
@@ -172,6 +172,7 @@
                 "type": "array",
                 "minItems": 2,
                 "maxItems": 4,
+                "description": "2-4 choices.",
                 "items": {
                   "type": "object",
                   "required": [

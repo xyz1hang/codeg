@@ -4469,6 +4469,24 @@ mod tests {
     }
 
     #[test]
+    fn parse_questions_accepts_two_word_headers_up_to_limit() {
+        const { assert!(MAX_HEADER_CHARS >= 24) };
+        for header in ["Session handoff".to_string(), "a".repeat(MAX_HEADER_CHARS)] {
+            let args = json!({ "questions": [{
+                "question": "Proceed?", "header": header, "multiSelect": false,
+                "options": [{ "label": "Yes", "description": "" }, { "label": "No", "description": "" }]
+            }] });
+            let qs = parse_questions(&args).expect("header within MAX_HEADER_CHARS should parse");
+            assert_eq!(qs[0].header, header);
+        }
+        let over = json!({ "questions": [{
+            "question": "Proceed?", "header": "a".repeat(MAX_HEADER_CHARS + 1), "multiSelect": false,
+            "options": [{ "label": "Yes", "description": "" }, { "label": "No", "description": "" }]
+        }] });
+        assert!(parse_questions(&over).is_err());
+    }
+
+    #[test]
     fn build_outcome_maps_labels_by_id_and_drops_unknown() {
         let qs = parse_questions(&valid_args()).unwrap();
         let qid = qs[0].id.clone();

@@ -186,13 +186,15 @@ jobs:
           workspaces: "./src-tauri -> target"
           shared-key: fork-sync-codeg-acp
 
-      - name: Run codeg-acp Rust tests
+      - name: Run fork Rust tests (codeg-acp & codeg-mcp)
         if: steps.check.outputs.should_release == 'true'
         working-directory: src-tauri
         env:
           CARGO_PROFILE_DEV_DEBUG: line-tables-only
           INSTA_UPDATE: "no"
-        run: cargo test -p codeg-acp --features codeg-acp/test-utils
+        run: |
+          cargo test -p codeg-acp --features codeg-acp/test-utils
+          cargo test -p codeg-mcp
 
       - id: push_and_release
         name: Push merged main after all gates pass
