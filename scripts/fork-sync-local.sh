@@ -273,11 +273,15 @@ if [[ "${SKIP_TESTS}" == "false" ]]; then
     src/components/usage-limits/usage-limits-panel.test.tsx \
     src/components/workspace/workspace-session-link-provider.test.tsx
 
-  echo "==> Running fork Rust gates (codeg-acp & codeg-mcp)"
+  echo "==> Running fork Rust gates (codeg-acp, codeg-protocol, codeg-mcp, cli_run)"
   (
     cd src-tauri
-    INSTA_UPDATE=no cargo test -p codeg-acp --features codeg-acp/test-utils
+    INSTA_UPDATE=no cargo test -p codeg-acp --features codeg-acp/test-utils usage_limits
+    INSTA_UPDATE=no cargo test -p codeg-acp --features codeg-acp/test-utils acp::question
+    INSTA_UPDATE=no cargo test -p codeg-acp --features codeg-acp/test-utils acp::cursor_ext
+    INSTA_UPDATE=no cargo test -p codeg-protocol acp::question
     INSTA_UPDATE=no cargo test -p codeg-mcp
+    INSTA_UPDATE=no cargo test -p codeg --features codeg/test-utils cli_run
   )
 else
   echo "==> Skipping fork tests (--skip-tests)"
