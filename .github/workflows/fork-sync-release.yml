@@ -11,6 +11,11 @@ on:
         required: false
         default: ""
         type: string
+      macos_runner:
+        description: "Optional primary macOS runner label (defaults to macos-15-intel to avoid arm64 pool exhaustion)"
+        required: false
+        default: ""
+        type: string
 
 env:
   RUST_BACKTRACE: short
@@ -237,7 +242,9 @@ jobs:
               repo,
               per_page: 30,
             });
-            const existing = releases.find((r) => r.tag_name === tag);
+            const existing = releases.find(
+              (r) => r.tag_name === tag || (r.draft && r.name === releaseName),
+            );
 
             let release;
             if (existing) {
@@ -249,6 +256,7 @@ jobs:
                 owner,
                 repo,
                 release_id: existing.id,
+                tag_name: tag,
                 target_commitish: releaseSha,
                 name: releaseName,
                 body: releaseBody,
@@ -278,7 +286,9 @@ jobs:
     needs: sync-and-test
     if: needs.sync-and-test.outputs.should_release == 'true'
     name: Build & sign macOS arm64
-    runs-on: macos-latest
+    # Cross-compile aarch64-apple-darwin on macos-15-intel by default to avoid
+    # GitHub-hosted macOS arm64 runner capacity timeouts (15m queue cancellation).
+    runs-on: ${{ inputs.macos_runner || 'macos-15-intel' }}
     permissions:
       contents: write
     steps:
@@ -307,7 +317,92 @@ jobs:
         uses: swatinem/rust-cache@v2
         with:
           workspaces: "./src-tauri -> target"
-          shared-key: fork-macos-aarch64-apple-darwin
+          shared-key: fork-macos-${{ runner.arch }}-aarch64-apple-darwin
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Stage sidecars for Tauri bundle
+        shell: bash
+        run: pnpm tauri:prepare-sidecars --target aarch64-apple-darwin
+
+      - name: Verify sidecars landed
+        shell: bash
+        run: |
+          set -euo pipefail
+          for bin in codeg-mcp codeg-computer-helper codeg-cli; do
+            file="src-tauri/binaries/${bin}-aarch64-apple-darwin"
+            if [[ ! -s "${file}" ]]; then
+              echo "FATAL: sidecar ${file} missing or empty after prepare-sidecars"
+              exit 1
+            fi
+            ls -la "${file}"
+          done
+          helper="src-tauri/binaries/codeg-computer-helper.app/Contents/MacOS/codeg-computer-helper"
+          if [[ ! -s "${helper}" ]]; then
+            echo "FATAL: helper app executable ${helper} missing or empty after prepare-sidecars"
+            exit 1
+          fi
+          ls -la "${helper}"
+
+      - name: Build, sign updater artifacts, and upload to draft release (macOS arm64)
+        uses: tauri-apps/tauri-action@v0.6.1
+        env:
+          CODEG_SKIP_SIDECAR: "1"
+          NODE_OPTIONS: --max-old-space-size=4096
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          releaseId: ${{ needs.sync-and-test.outputs.release_id }}
+          tagName: ${{ needs.sync-and-test.outputs.tag }}
+          releaseBody: ${{ needs.sync-and-test.outputs.release_body }}
+          releaseDraft: true
+          prerelease: false
+          tauriScript: pnpm tauri
+          args: --target aarch64-apple-darwin
+          includeUpdaterJson: true
+          retryAttempts: 2
+
+  build-macos-fallback:
+    needs:
+      - sync-and-test
+      - build-macos
+    if: >-
+      always() &&
+      needs.sync-and-test.outputs.should_release == 'true' &&
+      needs.build-macos.result != 'success'
+    name: Build & sign macOS arm64 (macos-15 fallback)
+    runs-on: macos-15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.sync-and-test.outputs.release_sha }}
+          fetch-depth: 0
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          run_install: false
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: "pnpm"
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+          shared-key: fork-macos-${{ runner.arch }}-aarch64-apple-darwin
 
       - name: Install frontend dependencies
         run: pnpm install --frozen-lockfile
@@ -358,7 +453,11 @@ jobs:
     needs:
       - sync-and-test
       - build-macos
-    if: needs.sync-and-test.outputs.should_release == 'true' && needs.build-macos.result == 'success'
+      - build-macos-fallback
+    if: >-
+      always() &&
+      needs.sync-and-test.outputs.should_release == 'true' &&
+      (needs.build-macos.result == 'success' || needs.build-macos-fallback.result == 'success')
     name: Verify updater assets & publish release
     runs-on: ubuntu-22.04
     permissions:
