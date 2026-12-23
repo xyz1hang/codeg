@@ -1269,7 +1269,7 @@
       "suppressUnstableFeaturesWarningAria": "Ocultar o aviso de recursos em desenvolvimento do Codex",
       "suppressUnstableFeaturesWarningHint": "Oculta o aviso \"Under-development features enabled\" do codex.",
       "sandboxGroupTitle": "Sandbox e aprovações",
-      "sandboxGroupHint": "Padrões de thread no ~/.codex/config.toml global, compartilhados com o codex CLI e o IDE. Os pedidos normais usam a predefinição do compositor, e, desde o codex-acp 2.16.1, os seus «Workspace access» e «Auto review» mantêm as pastas graváveis extras e o acesso à rede definidos aqui. Reinicie a sessão para aplicar.",
+      "sandboxGroupHint": "Padrões de thread no ~/.codex/config.toml global, compartilhados com o codex CLI e o IDE. Os pedidos normais, e /goal desde o codex-acp 2.17.0, usam a predefinição do compositor, e, desde o 2.16.1, os seus «Workspace access» e «Auto review» mantêm as pastas graváveis extras e o acesso à rede definidos aqui. Reinicie a sessão para aplicar.",
       "sandboxShadowedWarning": "O config.toml define default_permissions, então o codex usa esse perfil de permissões e ignora sandbox_mode. Remova default_permissions para usar os controles abaixo.",
       "sandboxPermissionsTableWarning": "O config.toml tem perfis [permissions] mas não default_permissions, então o codex não inicia. Defina default_permissions no editor abaixo.",
       "approvalPolicyLabel": "Política de aprovação",
@@ -5030,7 +5030,9 @@
     "spaceRing": "SpaceRing",
     "connect": {
       "title": "Adicionar dispositivo",
-      "description": "Escaneie com o celular ou abra no navegador de outro computador para usar o Codeg deste computador nesse dispositivo.",
+      "description": "Escaneie com o app Codeg no celular ou abra no navegador de outro computador para usar o Codeg deste computador nesse dispositivo.",
+      "appTitle": "Baixe o app Codeg",
+      "appDownload": "Baixar para {platform}",
       "tabRelay": "Qualquer rede · Escaneie para parear",
       "tabDirect": "Acesso direto",
       "loading": "Carregando…",
@@ -5054,8 +5056,8 @@
       "relayNoneOnlineDetail": "Os relays que você ativou ainda não se conectaram. O código QR aparece aqui assim que um se conectar.",
       "relaySteps": {
         "scan": {
-          "title": "Escaneie o código QR",
-          "detail": "Com a câmera do celular; o Codeg abre no navegador"
+          "title": "Escaneie com o app Codeg",
+          "detail": "Sem o app? A câmera do celular também serve e abre o Codeg no navegador"
         },
         "verify": {
           "title": "Confira os dígitos",
@@ -5072,7 +5074,7 @@
       "relayChooser": "Relay pelo qual o código QR abre",
       "via": "Via {relay}",
       "directOffTitle": "O acesso direto está desativado",
-      "directOffDetail": "Depois de ativado, dispositivos na mesma rede podem abrir o Codeg deste computador no navegador.",
+      "directOffDetail": "Depois de ativado, dispositivos na mesma rede podem abrir o Codeg deste computador no app Codeg ou no navegador.",
       "turnOn": "Ativar",
       "confirmStartTitle": "Abrir o Codeg para a rede local?",
       "confirmStartDescription": "O acesso direto vai escutar em {address}. Qualquer dispositivo na mesma rede poderá acessar o Codeg com o token de acesso, incluindo terminais e agentes.",

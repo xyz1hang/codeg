@@ -2316,11 +2316,11 @@ pub(crate) fn agent_debug_callback(
 /// codeg's own question and result tools ([`codeg_tool_auto_allow_option`]),
 /// and the history parser. So codeg turns lazy loading off, as it was through
 /// 1.1.83 (which takes the flag too). An option `qoder --acp` does not know
-/// makes it exit, but each release tried from 1.1.0 to 1.2.1 (1.1.0, 1.1.30,
+/// makes it exit, but each release tried from 1.1.0 to 1.2.3 (1.1.0, 1.1.30,
 /// 1.1.50, 1.1.64, 1.1.75, 1.1.81, 1.1.83, 1.1.84, 1.1.86, 1.1.87, 1.1.88,
 /// 1.1.89, 1.1.91, 1.1.98, 1.1.100, 1.1.103, 1.1.104, 1.1.105, 1.1.106,
-/// 1.1.107, 1.1.112, 1.2.1) takes `--settings`, and 1.1.30 and 1.1.64 open
-/// sessions with this one as without it.
+/// 1.1.107, 1.1.112, 1.2.1, 1.2.3) takes `--settings`, and 1.1.30 and 1.1.64
+/// open sessions with this one as without it.
 pub const QODER_LAUNCH_SETTINGS: &str = r#"{"mcp":{"lazyLoad":false}}"#;
 
 /// The arguments codeg adds after an npx agent's registry `args`: for Qoder,
@@ -9889,8 +9889,8 @@ fn build_new_session_request(
 }
 
 /// The `session/new` a connection sends: [`build_new_session_request`], except
-/// that a one-shot generation's Claude session is created with its own `_meta`
-/// (see `acp::one_shot::session_meta`). Never needed for load, resume or fork:
+/// that a one-shot generation's Claude or Codex session is created with its own
+/// `_meta` (see `acp::one_shot::session_meta`). Never needed for load, resume or fork:
 /// a one-shot connection only ever opens a fresh session.
 fn new_session_request_for(
     agent_type: AgentType,
@@ -12599,7 +12599,14 @@ async fn run_connection(
                             return Err(e);
                         }
                         let err_str = agent_error_text(&e);
-                        let forgotten_session = classify_session_load_error(&e);
+                        let opened_for_conversation = {
+                            let s = state.read().await;
+                            s.conversation_id.or(s.opened_conversation_id).is_some()
+                        };
+                        let forgotten_session = classify_session_load_error(&e).filter(|code| {
+                            opened_for_conversation
+                                || !codex_session_never_saved(agent_type, code)
+                        });
                         let recovers_locally =
                             recovers_load_failure_locally(agent_type, forgotten_session);
                         if let Some(code) = forgotten_session.filter(|_| !recovers_locally) {
@@ -17095,7 +17102,7 @@ const ZCODE_FAILED_TURN_NOTICES: &[(&str, &str, bool)] = &[
 ];
 
 /// The notices `zcode-acp-server` streams as reply chunks of its own besides
-/// the failure ones above (`src/i18n.ts` at 0.118.3, every message there that
+/// the failure ones above (`src/i18n.ts` at 0.118.5, every message there that
 /// is one bracketed line, in each language): retries, recoveries, queued
 /// prompts, sandbox and filesystem-permission hints, sub-agent status lines.
 /// As (start, end), the text around the message's placeholders (the sub-agent
@@ -17782,9 +17789,10 @@ const SESSION_GONE_MARKERS: &[&str] =
 /// `Slash command not supported in ACP integration: …` for a `/mcp` its ACP
 /// surface doesn't implement (issue #797) and keeps the session in its map;
 /// opencode wraps any provider-side turn error (rate limit, quota, invalid
-/// request) into -32603 and its very next prompt ends with `end_turn` (issue
-/// #659). Tearing the agent down for those is pure self-harm — the user waits
-/// out a full respawn for a turn that merely failed.
+/// request) into -32603 (an exhausted quota into -32003 since 2.6.7) and its
+/// very next prompt ends with `end_turn` (issue #659). Tearing the agent down
+/// for those is pure self-harm — the user waits out a full respawn for a turn
+/// that merely failed.
 ///
 /// Only five families stay terminal:
 ///  - `ResourceNotFound` — the agent has no record of the session id codeg
@@ -17894,6 +17902,17 @@ async fn defer_to_connection_report(
 ) -> agent_client_protocol::Error {
     tokio::time::sleep(CONNECTION_LOSS_GRACE).await;
     e
+}
+
+/// Whether a session no saved conversation is known for failed to open because
+/// Codex never wrote it: a new chat restarted before its first prompt ("restart
+/// to apply", Reconnect) asks for the session it was given, and Codex saves one
+/// only once it is prompted. There is nothing to lose, so the `session/new`
+/// fallback is right and the banner would strand an empty chat. Up to
+/// codex-acp 2.16.1 every unknown thread took that fallback, as a -32603 "no
+/// rollout found"; 2.17.0 answers -32002.
+fn codex_session_never_saved(agent_type: AgentType, code: &str) -> bool {
+    agent_type == AgentType::Codex && code == "resource_not_found"
 }
 
 /// Whether codeg can absorb a "the agent forgot this session" load failure by
@@ -45392,7 +45411,7 @@ mod tests {
     }
 
     #[test]
-    fn a_one_shot_session_new_carries_the_one_shot_meta_for_claude_only() {
+    fn a_one_shot_session_new_carries_the_one_shot_meta() {
         let cwd = std::path::PathBuf::from("/tmp/codeg");
         let req = new_session_request_for(
             AgentType::ClaudeCode,
@@ -45420,15 +45439,44 @@ mod tests {
         assert!(!meta.contains_key("systemPrompt"));
         assert!(meta["claudeCode"].get("options").is_none());
 
-        // Other agents take no meta either way.
-        let req = new_session_request_for(
-            AgentType::Codex,
-            &cwd,
-            Vec::new(),
-            &ClaudeSessionOptions::new(false),
-            true,
-        );
-        assert!(req.meta.is_none());
+        // Codex is asked for an ephemeral session, and only for a one-shot; an
+        // agent without such options takes no meta either way.
+        for (agent_type, one_shot, expected) in [
+            (AgentType::Codex, true, true),
+            (AgentType::Codex, false, false),
+            (AgentType::OpenCode, true, false),
+        ] {
+            let req = new_session_request_for(
+                agent_type,
+                &cwd,
+                Vec::new(),
+                &ClaudeSessionOptions::new(false),
+                one_shot,
+            );
+            let ephemeral = req
+                .meta
+                .as_ref()
+                .is_some_and(|meta| meta["codex"]["ephemeral"] == serde_json::json!(true));
+            assert_eq!(ephemeral, expected, "{agent_type:?} one_shot={one_shot}");
+            assert_eq!(req.meta.is_some(), expected);
+        }
+    }
+
+    /// codex-acp 2.17.0's answer for a thread with no rollout, verbatim. Only
+    /// Codex's lost session is the empty chat's; a busy one never is.
+    #[test]
+    fn a_codex_session_never_saved_is_told_from_the_other_failures() {
+        let missing: agent_client_protocol::Error = serde_json::from_value(serde_json::json!({
+            "code": -32002,
+            "message": "Session not found: 019a0000-0000-7000-8000-000000000000",
+            "data": { "sessionId": "019a0000-0000-7000-8000-000000000000" }
+        }))
+        .unwrap();
+        let code = classify_session_load_error(&missing).expect("classified");
+        assert_eq!(code, "resource_not_found");
+        assert!(codex_session_never_saved(AgentType::Codex, code));
+        assert!(!codex_session_never_saved(AgentType::ClaudeCode, code));
+        assert!(!codex_session_never_saved(AgentType::Codex, "session_busy"));
     }
 
     /// The `loadSession` capability gate hands the failure ladder a synthetic
