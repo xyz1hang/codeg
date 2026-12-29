@@ -553,6 +553,39 @@ pub enum BrokerMessage {
     /// `external_handle` it was sent with. Fire-and-forget: acknowledged with
     /// `Value::Null` whether or not the call was still running.
     CancelExtensionTool(BrokerCancelExtensionToolRequest),
+    /// List live or recent interactive (`Regular`) sessions visible to the
+    /// caller. Backs `list_sessions`; answered with a
+    /// [`crate::acp::session_messaging::SessionListResult`].
+    ListSessions(BrokerListSessionsRequest),
+    /// Push a message to a sibling `Regular` session. Backs
+    /// `send_session_message`; answered with a
+    /// [`crate::acp::session_messaging::SiblingMessageOutcome`].
+    SendSessionMessage(BrokerSendSessionMessageRequest),
+}
+
+/// Request payload for [`BrokerMessage::ListSessions`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrokerListSessionsRequest {
+    pub token: String,
+    #[serde(default)]
+    pub scope: crate::acp::session_messaging::SessionListScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+}
+
+/// Request payload for [`BrokerMessage::SendSessionMessage`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrokerSendSessionMessageRequest {
+    pub token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_id: Option<String>,
+    pub message: String,
+    #[serde(default)]
+    pub mode: crate::acp::session_messaging::SiblingDeliveryMode,
+    #[serde(default)]
+    pub expect_reply: bool,
 }
 
 /// What every extension tool name starts with (`ext_<name>__<tool_id>`). No

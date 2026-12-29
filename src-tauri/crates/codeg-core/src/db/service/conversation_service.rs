@@ -2036,6 +2036,73 @@ pub async fn find_live_by_session_ref(
     }
 }
 
+/// List active (non-deleted) `Regular` conversations sharing `external_id`,
+/// newest activity first. Multiple `Regular` rows can share an `external_id`
+/// (across agents, or after a session fork); non-`Regular` kinds (`Chat`,
+/// `Loop`, `Delegate`, `Personal`, `Ask`, `Check`) are excluded.
+#[codeg_macros::boxed_async]
+pub async fn list_regular_by_external_id(
+    conn: &DatabaseConnection,
+    external_id: &str,
+) -> Result<Vec<DbConversationSummary>, DbError> {
+    let external_id = external_id.trim();
+    if external_id.is_empty() {
+        return Ok(Vec::new());
+    }
+    let rows = conversation::Entity::find()
+        .filter(conversation::Column::ExternalId.eq(external_id))
+        .filter(conversation::Column::Kind.eq(ConversationKind::Regular))
+        .filter(conversation::Column::DeletedAt.is_null())
+        .order_by_desc(conversation::Column::UpdatedAt)
+        .order_by_desc(conversation::Column::Id)
+        .all(conn)
+        .await?;
+    Ok(rows.into_iter().map(conv_to_summary).collect())
+}
+
+/// List recent active `Regular` conversations (optionally scoped to one
+/// `folder_id`), ordered by `updated_at DESC, id DESC` and capped at `limit`.
+/// Excludes `Chat`, `Loop`, `Delegate`, `Personal`, `Ask`, and `Check` rows as
+/// well as conversations in soft-deleted folders when `folder_id` is `None`.
+#[codeg_macros::boxed_async]
+pub async fn list_regular_recent(
+    conn: &DatabaseConnection,
+    folder_id: Option<i32>,
+    limit: u64,
+) -> Result<Vec<DbConversationSummary>, DbError> {
+    use sea_orm::sea_query::Query;
+
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let mut query = conversation::Entity::find()
+        .filter(conversation::Column::Kind.eq(ConversationKind::Regular))
+        .filter(conversation::Column::DeletedAt.is_null());
+    match folder_id {
+        Some(fid) => {
+            query = query.filter(conversation::Column::FolderId.eq(fid));
+        }
+        None => {
+            query = query.filter(
+                conversation::Column::FolderId.in_subquery(
+                    Query::select()
+                        .column(folder::Column::Id)
+                        .from(folder::Entity)
+                        .and_where(folder::Column::DeletedAt.is_null())
+                        .to_owned(),
+                ),
+            );
+        }
+    }
+    let rows = query
+        .order_by_desc(conversation::Column::UpdatedAt)
+        .order_by_desc(conversation::Column::Id)
+        .limit(limit)
+        .all(conn)
+        .await?;
+    Ok(rows.into_iter().map(conv_to_summary).collect())
+}
+
 /// Look up a child conversation by its `delegation_call_id` (the broker's
 /// `task_id`). Returns `Ok(None)` when no row matches — used by the broker's
 /// `ChildStatusLookup` DB fallback to recover a delegation task's terminal
@@ -5416,6 +5483,183 @@ mod tests {
                 .await
                 .expect("count"),
             UnreadFinishedCounts::default()
+        );
+    }
+
+    #[tokio::test]
+    async fn list_regular_by_external_id_filters_kind_and_deleted_and_returns_forks() {
+        use sea_orm::sea_query::Expr;
+
+        let db = fresh_in_memory_db().await;
+        let folder = seed_folder(&db, "/tmp/codeg-regular-ext").await;
+
+        let reg1 = create(&db.conn, folder, AgentType::ClaudeCode, Some("Fork 1".into()), None)
+            .await
+            .expect("reg1");
+        let reg2 = create(&db.conn, folder, AgentType::Codex, Some("Fork 2".into()), None)
+            .await
+            .expect("reg2");
+        let reg_deleted = create(&db.conn, folder, AgentType::Gemini, Some("Deleted".into()), None)
+            .await
+            .expect("reg_deleted");
+        let delegate = create_with_delegation(
+            &db.conn,
+            folder,
+            AgentType::OpenCode,
+            Some("Delegate".into()),
+            None,
+            Some(DelegationLink {
+                parent_conversation_id: reg1.id,
+                parent_tool_use_id: "tu-ext".into(),
+                delegation_call_id: "call-ext".into(),
+                assistant: None,
+            }),
+        )
+        .await
+        .expect("delegate");
+
+        for id in [reg1.id, reg2.id, reg_deleted.id, delegate.id] {
+            conversation::Entity::update_many()
+                .col_expr(conversation::Column::ExternalId, Expr::value("uuid-1"))
+                .filter(conversation::Column::Id.eq(id))
+                .exec(&db.conn)
+                .await
+                .expect("set external_id");
+        }
+        soft_delete(&db.conn, reg_deleted.id)
+            .await
+            .expect("soft_delete");
+
+        let rows = list_regular_by_external_id(&db.conn, "uuid-1")
+            .await
+            .expect("list_regular_by_external_id");
+        let mut ids: Vec<i32> = rows.iter().map(|s| s.id).collect();
+        ids.sort_unstable();
+        let mut expected = vec![reg1.id, reg2.id];
+        expected.sort_unstable();
+        assert_eq!(ids, expected);
+        assert!(rows.iter().all(|s| s.kind == ConversationKind::Regular));
+    }
+
+    #[tokio::test]
+    async fn list_regular_recent_excludes_non_regular_kinds() {
+        use chrono::TimeZone;
+        use sea_orm::sea_query::Expr;
+
+        let db = fresh_in_memory_db().await;
+        let folder = seed_folder(&db, "/tmp/codeg-regular-recent").await;
+        let other_folder = seed_folder(&db, "/tmp/codeg-regular-recent-other").await;
+        let chat_folder = crate::db::service::folder_service::add_chat_folder(
+            &db.conn,
+            "/tmp/codeg-regular-recent-chat",
+        )
+        .await
+        .expect("chat folder")
+        .id;
+
+        let r1 = create(&db.conn, folder, AgentType::ClaudeCode, Some("R1".into()), None)
+            .await
+            .expect("r1");
+        let r2 = create(&db.conn, folder, AgentType::Codex, Some("R2".into()), None)
+            .await
+            .expect("r2");
+        let r3 = create(&db.conn, folder, AgentType::Gemini, Some("R3".into()), None)
+            .await
+            .expect("r3");
+        let r_other = create(
+            &db.conn,
+            other_folder,
+            AgentType::ClaudeCode,
+            Some("R other".into()),
+            None,
+        )
+        .await
+        .expect("r_other");
+
+        // Non-Regular kinds that must be excluded.
+        let personal = create_personal(&db.conn, folder, AgentType::ClaudeCode, Some("P".into()))
+            .await
+            .expect("personal");
+        let delegate = create_with_delegation(
+            &db.conn,
+            folder,
+            AgentType::Codex,
+            Some("D".into()),
+            None,
+            Some(DelegationLink {
+                parent_conversation_id: r1.id,
+                parent_tool_use_id: "tu-rec".into(),
+                delegation_call_id: "call-rec".into(),
+                assistant: None,
+            }),
+        )
+        .await
+        .expect("delegate");
+        let looped = create(&db.conn, folder, AgentType::ClaudeCode, Some("L".into()), None)
+            .await
+            .expect("loop");
+        let mut looped_active: conversation::ActiveModel = looped.clone().into();
+        looped_active.kind = Set(ConversationKind::Loop);
+        looped_active.update(&db.conn).await.expect("loop kind");
+        let ask = create_ask(&db.conn, r1.id, folder, AgentType::Codex, Some("A".into()), None)
+            .await
+            .expect("ask");
+        let check = create_check(&db.conn, r1.id, folder, AgentType::Codex, Some("K".into()), None)
+            .await
+            .expect("check");
+        let chat = create_chat(&db.conn, chat_folder, AgentType::ClaudeCode, Some("C".into()), None)
+            .await
+            .expect("chat");
+
+        // Deleted Regular row must also be excluded.
+        let deleted = create(&db.conn, folder, AgentType::ClaudeCode, Some("Del".into()), None)
+            .await
+            .expect("deleted");
+        soft_delete(&db.conn, deleted.id).await.expect("soft_delete");
+
+        // Give distinct updated_at timestamps so ordering and limit are deterministic.
+        let base = Utc.with_ymd_and_hms(2026, 12, 20, 12, 0, 0).single().unwrap();
+        let timed = [
+            (r1.id, 10),
+            (r2.id, 30),
+            (r3.id, 20),
+            (r_other.id, 40),
+            (personal.id, 100),
+            (delegate.id, 101),
+            (looped.id, 102),
+            (ask.id, 103),
+            (check.id, 104),
+            (chat.id, 105),
+            (deleted.id, 106),
+        ];
+        for (id, secs) in timed {
+            conversation::Entity::update_many()
+                .col_expr(
+                    conversation::Column::UpdatedAt,
+                    Expr::value(base + chrono::Duration::seconds(secs)),
+                )
+                .filter(conversation::Column::Id.eq(id))
+                .exec(&db.conn)
+                .await
+                .expect("set updated_at");
+        }
+
+        // Across all folders, capped at 3: r_other (40), r2 (30), r3 (20).
+        let all_capped = list_regular_recent(&db.conn, None, 3)
+            .await
+            .expect("all capped");
+        assert_eq!(
+            all_capped.iter().map(|s| s.id).collect::<Vec<_>>(),
+            vec![r_other.id, r2.id, r3.id]
+        );
+
+        // Scoped to `folder`, capped at 2: r2 (30), r3 (20).
+        let folder_capped = list_regular_recent(&db.conn, Some(folder), 2)
+            .await
+            .expect("folder capped");
+        assert_eq!(
+            folder_capped.iter().map(|s| s.id).collect::<Vec<_>>(),
+            vec![r2.id, r3.id]
         );
     }
 }
