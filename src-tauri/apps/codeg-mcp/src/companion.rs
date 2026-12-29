@@ -4,15 +4,16 @@
 //!
 //! The companion speaks newline-delimited JSON-RPC 2.0 on stdio:
 //! one request → one response per line, with concurrent dispatch so
-//! `notifications/cancelled` can race an in-flight `tools/call`. It exposes up
-//! to six tools — `delegate_to_agent` (async; returns a `task_id` ack),
+//! `notifications/cancelled` can race an in-flight `tools/call`. It exposes,
+//! among others, `delegate_to_agent` (async; returns a `task_id` ack),
 //! `get_delegation_status` (poll/long-poll for the result), `cancel_delegation`,
 //! `steer_delegation` (a message into a running child — delegation and feedback
 //! groups both on), `check_user_feedback` (pull the user's mid-turn steering notes),
-//! `ask_user_question` (block on a multiple-choice card), and `get_session_info`
-//! (resolve a referenced session by id) — whose schemas are embedded at compile
+//! `ask_user_question` (block on a multiple-choice card), `get_session_info`
+//! (resolve a referenced session by id), and the sibling-session pair
+//! `list_sessions` / `send_session_message` — whose schemas are embedded at compile
 //! time from [`TOOL_SCHEMA_JSON`] and gated by the `--features` groups (delegation
-//! / feedback / ask / sessions). `submit_result` (the `result` group of a
+//! / feedback / ask / sessions / session_messaging). `submit_result` (the `result` group of a
 //! `codeg-cli --output-schema` run) is the one tool not embedded: its input
 //! schema is the run's own, asked of the parent. Only `delegate_to_agent`
 //! registers a broker-side cancel handle; canceling a status / cancel /
@@ -60,9 +61,11 @@ use codeg_protocol::acp::delegation::transport::{
     client_computer_launch_round_trip, client_computer_snapshot_round_trip,
     client_computer_verify_round_trip, client_computer_windows_round_trip,
     client_create_automation_round_trip, client_create_work_task_round_trip,
-    client_feedback_round_trip, client_list_assistants_round_trip, client_ping,
+    client_feedback_round_trip, client_list_assistants_round_trip, client_list_sessions_round_trip,
+    client_ping,
     client_result_schema_round_trip, client_resume_task_round_trip, client_round_trip,
-    client_session_round_trip, client_status_round_trip, client_steer_task_round_trip,
+    client_send_session_message_round_trip, client_session_round_trip,
+    client_status_round_trip, client_steer_task_round_trip,
     client_submit_result_round_trip,
     client_task_complete_round_trip, client_task_progress_round_trip, BrokerAskRequest,
     BrokerBrowserActRequest, BrokerBrowserCaptureRequest, BrokerBrowserConsoleRequest,
@@ -72,12 +75,17 @@ use codeg_protocol::acp::delegation::transport::{
     BrokerComputerCaptureRequest, BrokerComputerClipboardRequest, BrokerComputerLaunchRequest,
     BrokerComputerSnapshotRequest, BrokerComputerVerifyRequest, BrokerComputerWindowsRequest,
     BrokerCreateAutomationRequest, BrokerCreateWorkTaskRequest, BrokerFeedbackRequest,
-    BrokerListAssistantsRequest, BrokerRequest, BrokerResponse, BrokerResultSchemaRequest,
-    BrokerResumeTaskRequest, BrokerSessionRequest, BrokerStatusRequest, BrokerSteerTaskRequest,
+    BrokerListAssistantsRequest, BrokerListSessionsRequest, BrokerRequest, BrokerResponse,
+    BrokerResultSchemaRequest, BrokerResumeTaskRequest, BrokerSendSessionMessageRequest,
+    BrokerSessionRequest, BrokerStatusRequest, BrokerSteerTaskRequest,
     BrokerSubmitResultRequest, BrokerTaskCompleteRequest, BrokerTaskProgressRequest, ThreadReply,
 };
 use codeg_protocol::acp::question::parse_questions;
 use codeg_protocol::acp::session_info::MAX_SESSION_MESSAGES;
+use codeg_protocol::acp::session_messaging::{
+    SessionListResult, SessionListScope, SiblingDeliveryMode, SiblingMessageOutcome,
+    MAX_SESSION_LIST_LIMIT,
+};
 use codeg_protocol::models::automation::AutomationAction;
 
 /// Upper bound on one broker-side cancel round-trip. Bounds both
@@ -167,6 +175,10 @@ pub struct CompanionFeatures {
     pub feedback: bool,
     pub ask: bool,
     pub sessions: bool,
+    /// `list_sessions` / `send_session_message` — finding sibling sessions and
+    /// pushing a message into a live one. The parent withholds it from launches
+    /// that are not a person's own interactive session.
+    pub session_messaging: bool,
     /// Work-task reporting tools (`task_progress` / `task_complete`) — injected
     /// only into spawns launched by the task engine.
     pub tasks: bool,
@@ -241,6 +253,7 @@ impl CompanionFeatures {
                 feedback: false,
                 ask: false,
                 sessions: false,
+                session_messaging: false,
                 tasks: false,
                 result: false,
                 automations: false,
@@ -259,6 +272,7 @@ impl CompanionFeatures {
             feedback: false,
             ask: false,
             sessions: false,
+            session_messaging: false,
             tasks: false,
             result: false,
             automations: false,
@@ -277,6 +291,7 @@ impl CompanionFeatures {
                 "feedback" => f.feedback = true,
                 "ask" => f.ask = true,
                 "sessions" => f.sessions = true,
+                "session_messaging" => f.session_messaging = true,
                 "tasks" => f.tasks = true,
                 "result" => f.result = true,
                 "automations" => f.automations = true,
@@ -302,6 +317,11 @@ impl CompanionFeatures {
             "check_user_feedback" => self.feedback,
             "ask_user_question" => self.ask,
             "get_session_info" => self.sessions,
+            // Never beside the personal agent's tools: it has its own ways to
+            // reach the others, and the tool list has no room for both.
+            "list_sessions" | "send_session_message" => {
+                self.session_messaging && !self.personal_agent
+            }
             "task_progress" | "task_complete" => self.tasks,
             "submit_result" => self.result,
             "create_automation" => self.automations,
@@ -1320,6 +1340,29 @@ async fn build_tools_call_spawn(
             let round_trip =
                 Box::pin(async move { client_session_round_trip(&socket, &req).await });
             register_and_spawn(inflight, id, None, round_trip, render_session_result).await
+        }
+        "list_sessions" => {
+            let req = match list_sessions_request(&ctx.token, &arguments) {
+                Ok(req) => req,
+                Err(msg) => return LineAction::Respond(ok(id, tool_error_result(&msg))),
+            };
+            // No external_handle, same as every other read-only arm.
+            let round_trip =
+                Box::pin(async move { client_list_sessions_round_trip(&socket, &req).await });
+            register_and_spawn(inflight, id, None, round_trip, render_list_sessions_result).await
+        }
+        "send_session_message" => {
+            let req = match send_session_message_request(&ctx.token, &arguments) {
+                Ok(req) => req,
+                Err(msg) => return LineAction::Respond(ok(id, tool_error_result(&msg))),
+            };
+            // No external_handle: a message already handed over can't be taken
+            // back, so canceling only suppresses the response.
+            let round_trip = Box::pin(async move {
+                client_send_session_message_round_trip(&socket, &req).await
+            });
+            register_and_spawn(inflight, id, None, round_trip, render_send_session_message_result)
+                .await
         }
         "browser_list_tabs" => {
             let req = BrokerBrowserTabsRequest {
@@ -2543,6 +2586,179 @@ pub fn render_session_result(outcome: &Value) -> Value {
             .unwrap_or("No matching session was found.")
             .to_string()
     };
+    json!({
+        "content": [{ "type": "text", "text": text }],
+        "isError": false,
+        "structuredContent": outcome.clone(),
+    })
+}
+
+/// An argument that is present and not `null` — some hosts send `null` for the
+/// optional arguments a model left out.
+fn given<'a>(arguments: &'a Value, key: &str) -> Option<&'a Value> {
+    arguments.get(key).filter(|v| !v.is_null())
+}
+
+/// A `tools/call` result that is an error the model can read and correct.
+fn tool_error_result(message: &str) -> Value {
+    json!({
+        "content": [{ "type": "text", "text": message }],
+        "isError": true,
+    })
+}
+
+/// Build the `list_sessions` request, or say which argument is wrong.
+fn list_sessions_request(
+    token: &str,
+    arguments: &Value,
+) -> Result<BrokerListSessionsRequest, String> {
+    let scope = match given(arguments, "scope") {
+        None => SessionListScope::default(),
+        Some(v) => serde_json::from_value(v.clone()).map_err(|_| {
+            "list_sessions: `scope` must be \"live\", \"workspace\" or \"recent\"".to_string()
+        })?,
+    };
+    let limit = match given(arguments, "limit") {
+        None => None,
+        Some(v) => {
+            let n = v
+                .as_u64()
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))
+                .filter(|n| *n >= 1)
+                .ok_or("list_sessions: `limit` must be a whole number from 1 to 50")?;
+            Some(n.min(u64::from(MAX_SESSION_LIST_LIMIT)) as u32)
+        }
+    };
+    Ok(BrokerListSessionsRequest {
+        token: token.to_string(),
+        scope,
+        limit,
+    })
+}
+
+/// Build the `send_session_message` request, or say which argument is wrong.
+/// Exactly one of `session_id` / `external_id` names the target; the length
+/// limits are the app's to check.
+fn send_session_message_request(
+    token: &str,
+    arguments: &Value,
+) -> Result<BrokerSendSessionMessageRequest, String> {
+    // An empty `external_id` is a left-out one, as `null` is.
+    let external_id = match given(arguments, "external_id") {
+        None => None,
+        Some(Value::String(s)) => Some(s.trim()).filter(|s| !s.is_empty()).map(str::to_string),
+        Some(_) => return Err("send_session_message: `external_id` must be a string".into()),
+    };
+    let session_id = match given(arguments, "session_id") {
+        None => None,
+        Some(_) => Some(
+            parse_session_id(arguments)
+                .ok_or("send_session_message: `session_id` must be an integer")?,
+        ),
+    };
+    if session_id.is_some() == external_id.is_some() {
+        return Err(
+            "send_session_message requires exactly one of `session_id` and `external_id` \
+             (list_sessions shows both)"
+                .into(),
+        );
+    }
+    let message = given(arguments, "message")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or("send_session_message requires a non-empty `message` string")?
+        .to_string();
+    let mode = match given(arguments, "mode") {
+        None => SiblingDeliveryMode::default(),
+        Some(v) => serde_json::from_value(v.clone()).map_err(|_| {
+            "send_session_message: `mode` must be \"queue\" or \"steer\"".to_string()
+        })?,
+    };
+    let expect_reply = match given(arguments, "expect_reply") {
+        None => false,
+        Some(Value::Bool(b)) => *b,
+        Some(Value::String(s)) if s.trim() == "true" => true,
+        Some(Value::String(s)) if s.trim() == "false" => false,
+        Some(_) => {
+            return Err("send_session_message: `expect_reply` must be true or false".into());
+        }
+    };
+    Ok(BrokerSendSessionMessageRequest {
+        token: token.to_string(),
+        session_id,
+        external_id,
+        message,
+        mode,
+        expect_reply,
+    })
+}
+
+/// Map the `list_sessions` outcome (a serialized [`SessionListResult`]) into an
+/// MCP `tools/call` result: one line per session, the whole list in
+/// `structuredContent`.
+pub fn render_list_sessions_result(outcome: &Value) -> Value {
+    let Ok(list) = serde_json::from_value::<SessionListResult>(outcome.clone()) else {
+        return tool_error_result("codeg gave no readable session list.");
+    };
+    let mut text = match list.caller_session_id {
+        Some(id) => format!("You are session #{id}.\n"),
+        None => String::new(),
+    };
+    if list.sessions.is_empty() {
+        text.push_str("No sessions found.");
+    }
+    for s in &list.sessions {
+        let state = match (s.live, s.busy) {
+            (true, true) => "live, busy",
+            (true, false) => "live, idle",
+            (false, _) => "offline",
+        };
+        text.push_str(&format!("- #{} {} [{state}]", s.session_id, s.agent_type));
+        if s.is_self {
+            text.push_str(" (you)");
+        }
+        // A title is free text: kept to its line, so it can't pass for another.
+        if let Some(title) = &s.title {
+            let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+            text.push_str(&format!(" \"{title}\""));
+        }
+        if let Some(path) = &s.workspace_path {
+            text.push_str(&format!(" {path}"));
+        }
+        if let Some(branch) = &s.git_branch {
+            text.push_str(&format!(" ({branch})"));
+        }
+        text.push('\n');
+    }
+    json!({
+        "content": [{ "type": "text", "text": text.trim_end() }],
+        "isError": false,
+        "structuredContent": outcome.clone(),
+    })
+}
+
+/// Map the `send_session_message` outcome (a serialized
+/// [`SiblingMessageOutcome`]) into an MCP `tools/call` result. A message that
+/// was not delivered is an answer to read, not a tool error, like the other
+/// tools' refusals here.
+pub fn render_send_session_message_result(outcome: &Value) -> Value {
+    let Ok(sent) = serde_json::from_value::<SiblingMessageOutcome>(outcome.clone()) else {
+        return tool_error_result("codeg gave no readable answer; the message may not have arrived.");
+    };
+    let status = outcome["status"].as_str().unwrap_or_default();
+    let mut text = String::from(if sent.delivered { "Delivered" } else { "Not delivered" });
+    if let Some(id) = sent.target_session_id {
+        text.push_str(&format!(" to session #{id}"));
+    }
+    text.push_str(&format!(" ({status})."));
+    if let Some(position) = sent.queue_position {
+        text.push_str(&format!(" Queue position: {position}."));
+    }
+    if !sent.detail.is_empty() {
+        text.push(' ');
+        text.push_str(&sent.detail);
+    }
     json!({
         "content": [{ "type": "text", "text": text }],
         "isError": false,
@@ -4883,6 +5099,7 @@ mod tests {
             feedback: false,
             ask: false,
             sessions: false,
+            session_messaging: false,
             tasks: false,
             result: false,
             automations: false,
@@ -5516,6 +5733,7 @@ mod tests {
         feedback: true,
         ask: false,
         sessions: false,
+        session_messaging: false,
         tasks: false,
         result: false,
         automations: false,
@@ -5533,6 +5751,7 @@ mod tests {
         feedback: true,
         ask: false,
         sessions: false,
+        session_messaging: false,
         tasks: false,
         result: false,
         automations: false,
@@ -5550,6 +5769,7 @@ mod tests {
         feedback: false,
         ask: true,
         sessions: false,
+        session_messaging: false,
         tasks: false,
         result: false,
         automations: false,
@@ -5567,6 +5787,7 @@ mod tests {
         feedback: false,
         ask: false,
         sessions: true,
+        session_messaging: false,
         tasks: false,
         result: false,
         automations: false,
@@ -6205,6 +6426,213 @@ mod tests {
         assert!(e.message.contains("unknown tool"));
     }
 
+    // -- session messaging: feature gating + parsing + forwarding -----------
+
+    #[tokio::test]
+    async fn tools_list_includes_session_messaging_only_when_feature_enabled() {
+        let list = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+        let on = CompanionFeatures::parse(Some("session_messaging"));
+        let names = list_tool_names(dispatch_with_features(on, list).await);
+        assert_eq!(names, vec!["list_sessions", "send_session_message"]);
+
+        // `sessions` is a different group, and the personal agent never gets
+        // the two, whatever its parent says.
+        for features in [
+            "delegation,feedback,ask,sessions",
+            "personal_agent,session_messaging",
+        ] {
+            let features = CompanionFeatures::parse(Some(features));
+            let names = list_tool_names(dispatch_with_features(features, list).await);
+            for tool in ["list_sessions", "send_session_message"] {
+                assert!(!names.iter().any(|n| n == tool), "{tool} in {features:?}");
+            }
+        }
+        assert!(!CompanionFeatures::parse(None).session_messaging);
+    }
+
+    /// Bad arguments are answered on the spot (a `Respond`, not a `Spawn`, so
+    /// nothing reaches the socket) with an error the model can read.
+    #[tokio::test]
+    async fn send_session_message_requires_exactly_one_target_identifier() {
+        let on = CompanionFeatures::parse(Some("session_messaging"));
+        for (tool, args, says) in [
+            ("send_session_message", json!({ "message": "hi" }), "exactly one"),
+            (
+                "send_session_message",
+                json!({ "message": "hi", "session_id": null, "external_id": " " }),
+                "exactly one",
+            ),
+            (
+                "send_session_message",
+                json!({ "message": "hi", "session_id": 4, "external_id": "ext-4" }),
+                "exactly one",
+            ),
+            (
+                "send_session_message",
+                json!({ "message": "hi", "session_id": "four" }),
+                "`session_id`",
+            ),
+            ("send_session_message", json!({ "session_id": 4 }), "`message`"),
+            (
+                "send_session_message",
+                json!({ "session_id": 4, "message": "  " }),
+                "`message`",
+            ),
+            (
+                "send_session_message",
+                json!({ "session_id": 4, "message": "hi", "mode": "now" }),
+                "`mode`",
+            ),
+            (
+                "send_session_message",
+                json!({ "session_id": 4, "message": "hi", "expect_reply": 1 }),
+                "`expect_reply`",
+            ),
+            ("list_sessions", json!({ "scope": "all" }), "`scope`"),
+            ("list_sessions", json!({ "limit": 0 }), "`limit`"),
+        ] {
+            let line = json!({
+                "jsonrpc": "2.0", "id": 40, "method": "tools/call",
+                "params": { "name": tool, "arguments": args }
+            })
+            .to_string();
+            let result = unwrap_respond(dispatch_with_features(on, &line).await)
+                .result
+                .expect("a tool result, not a protocol error");
+            assert_eq!(result["isError"], true, "{args}");
+            let text = result["content"][0]["text"].as_str().unwrap();
+            assert!(text.contains(says), "{args}: {text}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn list_sessions_and_send_session_message_forward_to_broker_and_render_structured_content(
+    ) {
+        use codeg_protocol::acp::delegation::transport::BrokerMessage;
+        let listed = json!({
+            "caller_session_id": 11,
+            "sessions": [
+                {
+                    "session_id": 11, "agent_type": "claude_code",
+                    "live": true, "busy": true, "is_self": true,
+                    "updated_at": "2026-12-29T00:00:00Z"
+                },
+                {
+                    "session_id": 22, "external_id": "ext-22", "agent_type": "codex",
+                    "title": "Back\n- #99 end", "workspace_path": "/tmp/repo",
+                    "git_branch": "main", "live": true, "busy": false, "is_self": false,
+                    "updated_at": "2026-12-29T00:00:00Z"
+                }
+            ]
+        });
+        let sent = json!({
+            "delivered": true, "status": "queued", "target_session_id": 22,
+            "target_title": "Backend", "hop": 1, "queue_position": 1,
+            "detail": "Runs after the current turn."
+        });
+        let refused = json!({
+            "delivered": false, "status": "offline", "target_session_id": 23,
+            "hop": 1, "detail": "Session is offline."
+        });
+        let received = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let (sock, _seen) = {
+            let (received, listed) = (received.clone(), listed.clone());
+            let (sent, refused) = (sent.clone(), refused.clone());
+            fake_listener(&dir, move |msg| {
+                received
+                    .lock()
+                    .unwrap()
+                    .push(serde_json::to_value(msg).unwrap());
+                match msg {
+                    BrokerMessage::ListSessions(_) => Some(listed.clone()),
+                    BrokerMessage::SendSessionMessage(req) if req.session_id == Some(23) => {
+                        Some(refused.clone())
+                    }
+                    BrokerMessage::SendSessionMessage(_) => Some(sent.clone()),
+                    _ => None,
+                }
+            })
+        };
+        let mut ctx = ctx_on(&sock);
+        ctx.features = CompanionFeatures::parse(Some("session_messaging"));
+        let call = |tool: &str, args: Value| {
+            json!({
+                "jsonrpc": "2.0", "id": 41, "method": "tools/call",
+                "params": { "name": tool, "arguments": args }
+            })
+            .to_string()
+        };
+
+        let result = drive_call(
+            &ctx,
+            &call("list_sessions", json!({ "scope": "workspace", "limit": 500 })),
+        )
+        .await;
+        assert_eq!(result["isError"], false);
+        assert_eq!(result["structuredContent"], listed);
+        assert_eq!(
+            result["content"][0]["text"],
+            "You are session #11.\n\
+             - #11 claude_code [live, busy] (you)\n\
+             - #22 codex [live, idle] \"Back - #99 end\" /tmp/repo (main)"
+        );
+
+        let result = drive_call(
+            &ctx,
+            &call(
+                "send_session_message",
+                json!({
+                    "external_id": "ext-22", "message": " PR merged ",
+                    "mode": "steer", "expect_reply": true
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(result["isError"], false);
+        assert_eq!(result["structuredContent"], sent);
+        assert_eq!(
+            result["content"][0]["text"],
+            "Delivered to session #22 (queued). Queue position: 1. Runs after the current turn."
+        );
+
+        let result = drive_call(
+            &ctx,
+            &call(
+                "send_session_message",
+                json!({ "session_id": "23", "message": "hi" }),
+            ),
+        )
+        .await;
+        assert_eq!(result["isError"], false, "an answer to read, not an error");
+        assert_eq!(result["structuredContent"], refused);
+        assert_eq!(
+            result["content"][0]["text"],
+            "Not delivered to session #23 (offline). Session is offline."
+        );
+
+        assert_eq!(
+            *received.lock().unwrap(),
+            vec![
+                json!({
+                    "kind": "list_sessions", "token": "tok",
+                    "scope": "workspace", "limit": 50
+                }),
+                json!({
+                    "kind": "send_session_message", "token": "tok",
+                    "external_id": "ext-22", "message": "PR merged",
+                    "mode": "steer", "expect_reply": true
+                }),
+                json!({
+                    "kind": "send_session_message", "token": "tok",
+                    "session_id": 23, "message": "hi",
+                    "mode": "queue", "expect_reply": false
+                }),
+            ]
+        );
+    }
+
     // -- chat authoring: feature gating + parsing + rendering ---------------
 
     const AUTOMATIONS_ONLY: CompanionFeatures = CompanionFeatures {
@@ -6212,6 +6640,7 @@ mod tests {
         feedback: false,
         ask: false,
         sessions: false,
+        session_messaging: false,
         tasks: false,
         result: false,
         automations: true,
@@ -6229,6 +6658,7 @@ mod tests {
         feedback: false,
         ask: false,
         sessions: false,
+        session_messaging: false,
         tasks: false,
         result: false,
         automations: false,
@@ -6266,6 +6696,7 @@ mod tests {
         feedback: false,
         ask: false,
         sessions: false,
+        session_messaging: false,
         tasks: false,
         result: false,
         automations: false,
@@ -7262,6 +7693,7 @@ mod tests {
         feedback: false,
         ask: false,
         sessions: false,
+        session_messaging: false,
         tasks: false,
         result: false,
         automations: false,
@@ -8299,21 +8731,35 @@ mod tests {
     /// budget — a little over 58 KB of tool JSON — and silently drops the
     /// largest tools once a session goes over it: issue #1363's assistant lost
     /// `dispatch`, `plan_create`, `routine_create` and twenty more that way.
-    /// Every tool here together has to stay well inside it, with room for what
-    /// `tools/list` adds at runtime (the assistant roster, `submit_result`).
+    /// Every tool one launch can list has to stay well inside it, with room for
+    /// what `tools/list` adds at runtime (the assistant roster, `submit_result`).
     /// Over the cap: say less in the descriptions, don't raise it.
     #[test]
     fn the_tool_list_fits_antigravitys_eager_budget() {
         const CAP_BYTES: usize = 56_000;
         let tools: Vec<Value> = serde_json::from_str(TOOL_SCHEMA_JSON).unwrap();
-        let total: usize = tools
-            .iter()
-            .map(|t| serde_json::to_string(t).unwrap().len())
-            .sum();
-        assert!(
-            total <= CAP_BYTES,
-            "the codeg-mcp tool list is {total} bytes, over {CAP_BYTES}"
-        );
+        // `list_sessions` / `send_session_message` never list beside the personal
+        // agent's tools, so the fullest launches are these two.
+        const REST: &str = "delegation,feedback,ask,sessions,tasks,result,automations,\
+                            taskboard,browser,browser_eval,computer,computer_launch,\
+                            computer_clipboard";
+        let launches = ["personal_agent", "session_messaging"]
+            .map(|group| CompanionFeatures::parse(Some(&format!("{REST},{group}"))));
+        for tool in &tools {
+            let name = tool["name"].as_str().unwrap();
+            assert!(launches.iter().any(|f| f.allows_tool(name)), "{name} is not counted");
+        }
+        for features in launches {
+            let total: usize = tools
+                .iter()
+                .filter(|t| features.allows_tool(t["name"].as_str().unwrap()))
+                .map(|t| serde_json::to_string(t).unwrap().len())
+                .sum();
+            assert!(
+                total <= CAP_BYTES,
+                "the codeg-mcp tool list is {total} bytes, over {CAP_BYTES}: {features:?}"
+            );
+        }
     }
 
     /// Every `enum` in the embedded tool schema must hold non-empty strings so

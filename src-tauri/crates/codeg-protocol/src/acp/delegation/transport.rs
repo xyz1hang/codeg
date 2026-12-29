@@ -939,6 +939,24 @@ pub async fn client_session_round_trip(
     message_round_trip(socket_path, &BrokerMessage::SessionInfo(req.clone())).await
 }
 
+/// Dispatch a `list_sessions` request and read back the serialized
+/// [`crate::acp::session_messaging::SessionListResult`].
+pub async fn client_list_sessions_round_trip(
+    socket_path: &str,
+    req: &BrokerListSessionsRequest,
+) -> io::Result<BrokerResponse> {
+    message_round_trip(socket_path, &BrokerMessage::ListSessions(req.clone())).await
+}
+
+/// Dispatch a `send_session_message` request and read back the serialized
+/// [`crate::acp::session_messaging::SiblingMessageOutcome`].
+pub async fn client_send_session_message_round_trip(
+    socket_path: &str,
+    req: &BrokerSendSessionMessageRequest,
+) -> io::Result<BrokerResponse> {
+    message_round_trip(socket_path, &BrokerMessage::SendSessionMessage(req.clone())).await
+}
+
 /// Dispatch a `task_progress` report and read back the `{ recorded }` ack.
 pub async fn client_task_progress_round_trip(
     socket_path: &str,

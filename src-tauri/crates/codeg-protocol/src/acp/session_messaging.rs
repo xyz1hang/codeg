@@ -3,6 +3,9 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Most sessions `list_sessions` returns, whatever `limit` asks for.
+pub const MAX_SESSION_LIST_LIMIT: u32 = 50;
+
 /// Scope filter for `list_sessions`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
