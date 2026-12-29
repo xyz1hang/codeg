@@ -16,6 +16,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use super::policy::PermissionPolicy;
+use crate::acp::session_messaging::{SessionListScope, SiblingDeliveryMode};
 
 /// Bumped only when the HTTP contract breaks. A single new feature is a new
 /// [`capability`] instead.
@@ -45,6 +46,8 @@ pub mod capability {
     /// `outputSchema` in `cli_run_start`, and `structured_output` in the
     /// result.
     pub const OUTPUT_SCHEMA: &str = "output_schema";
+    /// `cli_sessions`, `cli_session_message`.
+    pub const SESSION_MESSAGING: &str = "session_messaging";
 }
 
 /// The exit code of `codeg-cli result` for a run that has not settled within
@@ -434,6 +437,40 @@ pub struct AssistantEntry {
     pub name: String,
     pub agent: String,
     pub description: String,
+}
+
+// ── sessions ─────────────────────────────────────────────────────────────────
+
+/// `POST /api/cli_sessions` — the sessions open in Codeg, or lately used.
+/// Answered with a [`SessionListResult`](crate::acp::session_messaging::SessionListResult).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionsRequest {
+    #[serde(default)]
+    pub scope: SessionListScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+    /// The folder [`SessionListScope::Workspace`] lists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub working_dir: Option<String>,
+}
+
+/// `POST /api/cli_session_message` — a message to one live session, named by
+/// exactly one of the two ids. Answered with a
+/// [`SiblingMessageOutcome`](crate::acp::session_messaging::SiblingMessageOutcome),
+/// also when it was not delivered.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionMessageRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_id: Option<String>,
+    pub message: String,
+    #[serde(default)]
+    pub mode: SiblingDeliveryMode,
+    #[serde(default)]
+    pub expect_reply: bool,
 }
 
 // ── errors ───────────────────────────────────────────────────────────────────

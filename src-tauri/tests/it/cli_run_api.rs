@@ -55,6 +55,8 @@ async fn the_cli_routes_take_the_main_token() {
         "/api/cli_agent_install_get",
         "/api/cli_agents",
         "/api/cli_assistants",
+        "/api/cli_sessions",
+        "/api/cli_session_message",
     ] {
         let missing = server.post(route).json(&json!({})).await;
         assert_eq!(missing.status_code(), 401, "{route} without a token");
@@ -114,6 +116,7 @@ async fn hello_answers_without_a_token_and_proves_the_main_token() {
         "worktree",
         "automations",
         "agent_install",
+        "session_messaging",
     ] {
         assert!(
             answer.capabilities.iter().any(|c| c == capability),

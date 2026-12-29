@@ -339,6 +339,15 @@ impl AppState {
             browser_tools_config,
             computer_tools_config,
         ) = build_delegation_stack(&connection_manager, db.conn.clone(), data_dir.clone());
+        cli_runs.set_session_messaging(Arc::new(
+            crate::commands::session_messaging::DbSessionMessagingService::new(
+                Arc::new(crate::db::AppDatabase {
+                    conn: db.conn.clone(),
+                }),
+                Arc::new(connection_manager.clone_ref()),
+                session_messaging_config.clone(),
+            ),
+        ));
 
         Self {
             db,

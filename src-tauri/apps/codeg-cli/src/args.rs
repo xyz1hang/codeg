@@ -4,6 +4,8 @@
 //! codeg-cli [GLOBAL] [run] [RUN OPTIONS] [PROMPT]
 //! codeg-cli agents|assistants|status [--json]
 //! codeg-cli open [--wait DUR] [--json]
+//! codeg-cli sessions [--scope SCOPE] [--limit N] [--json]
+//! codeg-cli notify (--session ID | --external-id ID) -m TEXT [--mode MODE] [--expect-reply] [--json]
 //! codeg-cli extension init|validate|pack|dev|logs|emit|request|install|update|list|uninstall …
 //! ```
 //!
@@ -17,6 +19,9 @@ use std::time::Duration;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
+use codeg_protocol::acp::session_messaging::{
+    SessionListScope, SiblingDeliveryMode, MAX_SESSION_LIST_LIMIT,
+};
 use codeg_protocol::cli_run::policy::PermissionPolicy;
 
 #[derive(Parser, Debug)]
@@ -84,6 +89,10 @@ impl Cli {
         if cli.global.standalone {
             let refused = match &cli.command {
                 Some(Command::Open(_)) => Some("open starts the desktop app"),
+                Some(Command::Sessions(_)) | Some(Command::Notify(_)) => Some(
+                    "a --standalone server is started for its command alone, so no session is \
+                     open in it",
+                ),
                 Some(Command::Result(_)) | Some(Command::Cancel(_)) => Some(
                     "a --standalone server ends with its command, so it has no run of an earlier \
                      command",
@@ -275,6 +284,11 @@ pub enum Command {
     Cancel(CancelArgs),
     /// The automations saved in Codeg; `automations run ID` runs one now.
     Automations(AutomationsArgs),
+    /// The sessions open in Codeg, which `notify` can send a message to.
+    Sessions(SessionsArgs),
+    /// Send a message to a session open in Codeg: it starts a turn there, or
+    /// waits for the one under way to end.
+    Notify(NotifyArgs),
     /// Extensions: write, check and pack one; load a folder for development;
     /// install, update, list and remove them on a running Codeg.
     Extension(crate::extension::ExtensionArgs),
@@ -351,6 +365,91 @@ pub struct AutomationRunArgs {
     /// Print JSON instead of a line.
     #[arg(long)]
     pub json: bool,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct SessionsArgs {
+    /// Which sessions to list.
+    #[arg(long, value_enum, value_name = "SCOPE", default_value_t = ScopeArg::Live)]
+    pub scope: ScopeArg,
+
+    /// How many to list at most, 1 to 50 (default: 20).
+    #[arg(
+        long,
+        value_name = "N",
+        value_parser = clap::value_parser!(u32).range(1..=i64::from(MAX_SESSION_LIST_LIMIT))
+    )]
+    pub limit: Option<u32>,
+
+    /// Print JSON instead of a table.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
+pub enum ScopeArg {
+    /// Those open right now (the default).
+    Live,
+    /// Those of the current directory's folder, open or not.
+    Workspace,
+    /// The last used, open or not.
+    Recent,
+}
+
+impl From<ScopeArg> for SessionListScope {
+    fn from(scope: ScopeArg) -> Self {
+        match scope {
+            ScopeArg::Live => Self::Live,
+            ScopeArg::Workspace => Self::Workspace,
+            ScopeArg::Recent => Self::Recent,
+        }
+    }
+}
+
+#[derive(Args, Debug, Clone)]
+#[command(group = clap::ArgGroup::new("target").required(true).args(["session", "external_id"]))]
+pub struct NotifyArgs {
+    /// The session, by its id in Codeg (`codeg-cli sessions`).
+    #[arg(long, value_name = "ID")]
+    pub session: Option<i32>,
+
+    /// The session, by the id its agent gave it.
+    #[arg(long, value_name = "ID")]
+    pub external_id: Option<String>,
+
+    /// The message.
+    #[arg(short = 'm', long, value_name = "TEXT")]
+    pub message: String,
+
+    /// When a turn is under way: wait for its end, or join it.
+    #[arg(long, value_enum, value_name = "MODE", default_value_t = DeliveryArg::Queue)]
+    pub mode: DeliveryArg,
+
+    /// Tell the session that a reply is wanted. This command does not wait
+    /// for one.
+    #[arg(long)]
+    pub expect_reply: bool,
+
+    /// Print JSON instead of a line.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, ValueEnum)]
+pub enum DeliveryArg {
+    /// Wait for the turn to end (the default).
+    Queue,
+    /// Hand the message to the turn under way.
+    Steer,
+}
+
+impl From<DeliveryArg> for SiblingDeliveryMode {
+    fn from(mode: DeliveryArg) -> Self {
+        match mode {
+            DeliveryArg::Queue => Self::Queue,
+            DeliveryArg::Steer => Self::Steer,
+        }
+    }
 }
 
 #[derive(Args, Debug, Clone, Default)]
@@ -916,6 +1015,84 @@ mod tests {
     }
 
     #[test]
+    fn sessions_takes_a_scope_and_a_limit() {
+        match parse(&["sessions"]).unwrap().command {
+            Some(Command::Sessions(s)) => {
+                assert_eq!(s.scope, ScopeArg::Live);
+                assert_eq!(s.limit, None);
+                assert!(!s.json);
+            }
+            other => panic!("{other:?}"),
+        }
+        match parse(&["sessions", "--scope", "workspace", "--limit", "5", "--json"])
+            .unwrap()
+            .command
+        {
+            Some(Command::Sessions(s)) => {
+                assert_eq!(s.scope, ScopeArg::Workspace);
+                assert_eq!(s.limit, Some(5));
+                assert!(s.json);
+            }
+            other => panic!("{other:?}"),
+        }
+        for words in [
+            &["sessions", "--scope", "all"][..],
+            &["sessions", "--limit", "0"][..],
+            &["sessions", "--limit", "51"][..],
+        ] {
+            assert_eq!(parse(words).unwrap_err().exit_code(), 2, "{words:?}");
+        }
+    }
+
+    #[test]
+    fn notify_names_one_session_and_a_message() {
+        match parse(&["notify", "--session", "214", "-m", "done"])
+            .unwrap()
+            .command
+        {
+            Some(Command::Notify(n)) => {
+                assert_eq!(n.session, Some(214));
+                assert_eq!(n.external_id, None);
+                assert_eq!(n.message, "done");
+                assert_eq!(n.mode, DeliveryArg::Queue);
+                assert!(!n.expect_reply && !n.json);
+            }
+            other => panic!("{other:?}"),
+        }
+        match parse(&[
+            "notify",
+            "--external-id",
+            "04792a9c",
+            "-m",
+            "urgent",
+            "--mode",
+            "steer",
+            "--expect-reply",
+            "--json",
+        ])
+        .unwrap()
+        .command
+        {
+            Some(Command::Notify(n)) => {
+                assert_eq!(n.session, None);
+                assert_eq!(n.external_id.as_deref(), Some("04792a9c"));
+                assert_eq!(n.mode, DeliveryArg::Steer);
+                assert!(n.expect_reply && n.json);
+            }
+            other => panic!("{other:?}"),
+        }
+        for words in [
+            &["notify", "--session", "1", "--external-id", "x", "-m", "hi"][..],
+            &["notify", "-m", "hi"][..],
+            &["notify", "--session", "1"][..],
+            &["notify", "--session", "one", "-m", "hi"][..],
+            &["notify", "--session", "1", "-m", "hi", "--mode", "now"][..],
+        ] {
+            assert_eq!(parse(words).unwrap_err().exit_code(), 2, "{words:?}");
+        }
+    }
+
+    #[test]
     fn standalone_goes_with_what_lives_as_long_as_the_command() {
         assert!(
             parse(&["--standalone", "-a", "codex", "x"])
@@ -931,6 +1108,8 @@ mod tests {
             &["--standalone", "result", "8d0c7c2e"][..],
             &["--standalone", "cancel", "8d0c7c2e"][..],
             &["--standalone", "open"][..],
+            &["--standalone", "sessions"][..],
+            &["--standalone", "notify", "--session", "1", "-m", "hi"][..],
             &["--standalone", "automations", "run", "3", "--wait", "1m"][..],
             &["--standalone", "agents", "install", "codex", "--wait", "1m"][..],
         ] {

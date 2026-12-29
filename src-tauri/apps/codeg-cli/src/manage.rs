@@ -1,7 +1,8 @@
 //! `agents install` and `automations`: what Codeg's settings and its
-//! Automations page do, from a script.
+//! Automations page do, from a script; `sessions` and `notify`: the sessions
+//! open in Codeg, and a message to one.
 //!
-//! Both follow something the runtime does on its own — an install, an
+//! The first two follow something the runtime does on its own — an install, an
 //! automation run — that goes on whether or not this command waits for it:
 //! an interrupt, or the end of `--wait`, never cancels it.
 
@@ -11,15 +12,18 @@ use std::time::Duration;
 use serde_json::json;
 use tokio::time::Instant;
 
+use codeg_protocol::acp::session_messaging::{
+    SessionListResult, SessionListScope, SessionSummaryItem, SiblingMessageOutcome,
+};
 use codeg_protocol::cli_run::wire::{
     capability, AgentInstallGetRequest, AgentInstallRequest, AgentInstallState, AutomationEntry,
-    AutomationRunGetRequest, AutomationRunRequest, AutomationRunState, Subtype,
-    STILL_RUNNING_EXIT_CODE,
+    AutomationRunGetRequest, AutomationRunRequest, AutomationRunState, SessionMessageRequest,
+    SessionsRequest, Subtype, STILL_RUNNING_EXIT_CODE,
 };
 
 use super::args::{
     AgentInstallArgs, AutomationRunArgs, AutomationsAction, AutomationsArgs, GlobalArgs,
-    OutputFormat,
+    NotifyArgs, OutputFormat, SessionsArgs,
 };
 use super::connect::{self, Connection, Env};
 use super::follow::{follow, LOOK_SLACK};
@@ -322,5 +326,171 @@ fn report_run(out: &Output, json: bool, state: &AutomationRunState, waited: bool
     ));
     if let Some(error) = &state.error {
         out.error_lines(error, &[]);
+    }
+}
+
+// ── sessions ────────────────────────────────────────────────────────────────
+
+pub async fn sessions(global: &GlobalArgs, args: &SessionsArgs, env: &Env) -> i32 {
+    let out = Output::new(format(args.json), global);
+    let list = match sessions_inner(global, args, env).await {
+        Ok(list) => list,
+        Err(f) => {
+            out.failure(&f, &RunRef::default());
+            return f.exit_code();
+        }
+    };
+    if args.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&list).expect("serializes")
+        );
+    } else if list.sessions.is_empty() {
+        println!("no sessions found");
+    } else {
+        print!("{}", session_table(&list.sessions));
+    }
+    0
+}
+
+async fn sessions_inner(
+    global: &GlobalArgs,
+    args: &SessionsArgs,
+    env: &Env,
+) -> Result<SessionListResult, Failure> {
+    let (conn, _) = connect::connect(global, env).await?;
+    needs(&conn, capability::SESSION_MESSAGING, "list its sessions")?;
+    let scope = args.scope.into();
+    let working_dir = if scope != SessionListScope::Workspace {
+        None
+    } else if conn.remote {
+        return Err(Failure::usage(
+            "workspace_scope_takes_no_url",
+            "--scope workspace lists the sessions of the current directory's folder on this \
+             machine; it takes no --url",
+        ));
+    } else {
+        let dir = std::env::current_dir()
+            .map_err(|e| Failure::usage("no_cwd", format!("no current directory: {e}")))?;
+        Some(dir.to_string_lossy().into_owned())
+    };
+    conn.post(
+        "cli_sessions",
+        &SessionsRequest {
+            scope,
+            limit: args.limit,
+            working_dir,
+        },
+        Duration::from_secs(60),
+    )
+    .await
+}
+
+fn session_table(sessions: &[SessionSummaryItem]) -> String {
+    let path = |s: &SessionSummaryItem| s.workspace_path.clone().unwrap_or_else(|| "-".into());
+    let width = sessions
+        .iter()
+        .map(|s| path(s).chars().count())
+        .max()
+        .unwrap_or(0)
+        .max("WORKSPACE".len());
+    let mut table = format!(
+        "{:>5}  {:12}  {:7}  {:width$}  TITLE\n",
+        "ID", "AGENT", "STATE", "WORKSPACE"
+    );
+    for s in sessions {
+        let state = match (s.live, s.busy) {
+            (true, true) => "busy",
+            (true, false) => "idle",
+            (false, _) => "offline",
+        };
+        // A title is free text: kept to its row, and out of the terminal's
+        // control sequences.
+        let title = s
+            .title
+            .as_deref()
+            .unwrap_or("-")
+            .split(|c: char| c.is_whitespace() || c.is_control())
+            .filter(|word| !word.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        table.push_str(&format!(
+            "{:>5}  {:12}  {:7}  {:width$}  {title}\n",
+            s.session_id,
+            s.agent_type,
+            state,
+            path(s)
+        ));
+    }
+    table
+}
+
+/// Exit 0 when the message was delivered or queued, 1 when it was not.
+pub async fn notify(global: &GlobalArgs, args: &NotifyArgs, env: &Env) -> i32 {
+    let out = Output::new(format(args.json), global);
+    let outcome = match notify_inner(global, args, env).await {
+        Ok(outcome) => outcome,
+        Err(f) => {
+            out.failure(&f, &RunRef::default());
+            return f.exit_code();
+        }
+    };
+    if args.json {
+        Output::json_line(&outcome);
+    }
+    if !outcome.delivered {
+        out.error_lines(&outcome.detail, &[]);
+        return Subtype::ErrorDuringExecution.exit_code();
+    }
+    if !args.json {
+        println!("{}", outcome.detail);
+    }
+    0
+}
+
+async fn notify_inner(
+    global: &GlobalArgs,
+    args: &NotifyArgs,
+    env: &Env,
+) -> Result<SiblingMessageOutcome, Failure> {
+    let (conn, _) = connect::connect(global, env).await?;
+    needs(&conn, capability::SESSION_MESSAGING, "message its sessions")?;
+    conn.post(
+        "cli_session_message",
+        &SessionMessageRequest {
+            session_id: args.session,
+            external_id: args.external_id.clone(),
+            message: args.message.clone(),
+            mode: args.mode.into(),
+            expect_reply: args.expect_reply,
+        },
+        Duration::from_secs(60),
+    )
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_session_title_stays_on_its_row() {
+        let table = session_table(&[SessionSummaryItem {
+            session_id: 214,
+            external_id: None,
+            agent_type: "codex".into(),
+            title: Some("fix\n  999  \u{1b}[2Jbug".into()),
+            workspace_path: Some("/repo".into()),
+            git_branch: None,
+            live: true,
+            busy: false,
+            is_self: false,
+            updated_at: String::new(),
+        }]);
+        assert_eq!(
+            table,
+            "   ID  AGENT         STATE    WORKSPACE  TITLE\n  \
+             214  codex         idle     /repo      fix 999 [2Jbug\n"
+        );
     }
 }

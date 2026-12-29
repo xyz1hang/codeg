@@ -57,6 +57,7 @@ use crate::acp::result_tool::ResultToolAccess;
 use crate::acp::session_info::{SessionInfo, SessionInfoAccess};
 use crate::acp::session_messaging::{
     SessionListResult, SessionMessagingAccess, SiblingMessageOutcome, SiblingMessageStatus,
+    DEFAULT_SESSION_LIST_LIMIT,
 };
 use crate::acp::work_task_tools::{TaskReportAck, WorkTaskToolAccess};
 use serde_json::Value;
@@ -66,9 +67,6 @@ use serde_json::Value;
 /// keeps running past this; the LLM simply re-issues the wait. An explicit
 /// `wait_ms = 0` opts out of the ceiling and blocks until the task is terminal.
 const STATUS_WAIT_MAX_MS: u64 = 60_000;
-
-/// How many sessions `list_sessions` returns when the caller names no limit.
-const DEFAULT_SESSION_LIST_LIMIT: u32 = 20;
 
 
 /// The bound-but-not-yet-served socket handed from [`DelegationListener::bind`]

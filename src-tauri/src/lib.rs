@@ -1294,7 +1294,7 @@ mod tauri_app {
                 // states so commands (Tauri + web) can resolve them by type.
                 // MUST run before the LifecycleSubscriber spawn below so the
                 // broker handle is available to it.
-                let broker_for_lifecycle = {
+                let (broker_for_lifecycle, session_messaging) = {
                     let cm_state = app.state::<ConnectionManager>();
                     let db_conn = app.state::<db::AppDatabase>().conn.clone();
                     let (
@@ -1406,6 +1406,18 @@ mod tauri_app {
                     );
                     app.manage(computer_service.clone());
 
+                    // One instance for the agents' tools and `codeg-cli`
+                    // (below): one rate limit.
+                    let session_messaging = std::sync::Arc::new(
+                        crate::commands::session_messaging::DbSessionMessagingService::new(
+                            std::sync::Arc::new(db::AppDatabase {
+                                conn: db_conn.clone(),
+                            }),
+                            std::sync::Arc::new(cm_state.clone_ref()),
+                            session_messaging_config.clone(),
+                        ),
+                    );
+
                     let listener_broker = broker.clone();
                     let listener = crate::acp::delegation::listener::DelegationListener::new(
                         listener_broker,
@@ -1458,15 +1470,7 @@ mod tauri_app {
                                 manager: std::sync::Arc::new(cm_state.clone_ref()),
                             },
                         ),
-                        std::sync::Arc::new(
-                            crate::commands::session_messaging::DbSessionMessagingService::new(
-                                std::sync::Arc::new(db::AppDatabase {
-                                    conn: db_conn.clone(),
-                                }),
-                                std::sync::Arc::new(cm_state.clone_ref()),
-                                session_messaging_config.clone(),
-                            ),
-                        ),
+                        session_messaging.clone(),
                     );
                     // Bind through the service handle rather than a bare
                     // `listener.run` spawn: it keeps the bind error and the
@@ -1483,7 +1487,7 @@ mod tauri_app {
                             tracing::error!("[delegation] listener failed to start: {e}");
                         }
                     });
-                    broker
+                    (broker, session_messaging)
                 };
 
                 // Spawn the LifecycleSubscriber: persists cross-connection DB state
@@ -1524,6 +1528,7 @@ mod tauri_app {
                     service.set_opener(std::sync::Arc::new(DesktopSessionOpener(
                         app.handle().clone(),
                     )));
+                    service.set_session_messaging(session_messaging);
                     let access =
                         crate::cli_run::listener::CliAccess::new(service.clone(), effective_data_dir.clone());
                     access.attach_extensions(extension_host.clone());

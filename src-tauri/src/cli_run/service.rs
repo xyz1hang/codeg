@@ -37,6 +37,9 @@ use crate::acp::types::{
     AcpEvent, ConnectionStatus, EventEnvelope, PermissionAnswerOrigin, PermissionOptionInfo,
     PromptInputBlock, SessionConfigKindInfo, SessionConfigOptionInfo,
 };
+use crate::acp::session_messaging::{
+    SessionListResult, SessionMessagingAccess, SiblingMessageOutcome, DEFAULT_SESSION_LIST_LIMIT,
+};
 use crate::acp::{InternalEventBus, SessionState};
 use crate::db::entities::conversation::{self, ConversationStatus};
 use crate::db::service::{assistant_service, conversation_service, folder_service};
@@ -60,6 +63,9 @@ use super::worktree::RunWorktree;
 pub use codeg_protocol::cli_run::service::*;
 
 pub use super::CLI_OWNER_LABEL;
+
+/// Who a `codeg-cli notify` message is from, as its receiver reads it.
+const CLI_SENDER_LABEL: &str = "codeg-cli";
 
 /// How long a reservation waits for its `start` — room to upload a 10 MiB
 /// prompt over a slow link.
@@ -463,6 +469,7 @@ pub struct CliRunService {
     launcher: Arc<dyn AgentLauncher>,
     timings: Timings,
     opener: OnceLock<Arc<dyn SessionOpener>>,
+    messaging: OnceLock<Arc<dyn SessionMessagingAccess>>,
     registry: StdMutex<Registry>,
     installs: Arc<super::agent_install::AgentInstalls>,
 }
@@ -515,6 +522,7 @@ impl CliRunService {
             launcher,
             timings,
             opener: OnceLock::new(),
+            messaging: OnceLock::new(),
             registry: StdMutex::new(Registry::default()),
             installs: Arc::default(),
         })
@@ -529,6 +537,12 @@ impl CliRunService {
         let _ = self.opener.set(opener);
     }
 
+    /// Install the runtime's session messaging: the instance its agents' tools
+    /// use too, so that one rate limit counts every sender. Once.
+    pub fn set_session_messaging(&self, messaging: Arc<dyn SessionMessagingAccess>) {
+        let _ = self.messaging.set(messaging);
+    }
+
     pub fn capabilities(&self) -> Vec<String> {
         let mut caps = vec![
             capability::RUN.to_string(),
@@ -541,6 +555,9 @@ impl CliRunService {
         ];
         if self.opener.get().is_some() {
             caps.push(capability::OPEN_SESSION.to_string());
+        }
+        if self.messaging.get().is_some() {
+            caps.push(capability::SESSION_MESSAGING.to_string());
         }
         caps
     }
@@ -2861,6 +2878,49 @@ impl CliRunService {
         req: &wire::AgentInstallGetRequest,
     ) -> Result<wire::AgentInstallState, CliError> {
         self.installs.get(req).await
+    }
+
+    fn messaging(&self) -> Result<&dyn SessionMessagingAccess, CliError> {
+        self.messaging.get().map(Arc::as_ref).ok_or_else(|| {
+            CliError::incompatible(
+                "runtime_incompatible",
+                "this codeg does not pass messages to its sessions",
+            )
+        })
+    }
+
+    pub async fn sessions(
+        &self,
+        req: &wire::SessionsRequest,
+    ) -> Result<SessionListResult, CliError> {
+        Ok(self
+            .messaging()?
+            .list_sessions(
+                None,
+                req.working_dir.as_deref().map(Path::new),
+                req.scope,
+                req.limit.unwrap_or(DEFAULT_SESSION_LIST_LIMIT),
+            )
+            .await)
+    }
+
+    /// Send a message from outside any session, so always at the first hop.
+    pub async fn session_message(
+        &self,
+        req: wire::SessionMessageRequest,
+    ) -> Result<SiblingMessageOutcome, CliError> {
+        Ok(self
+            .messaging()?
+            .send_message(
+                None,
+                Some(CLI_SENDER_LABEL),
+                req.session_id,
+                req.external_id.as_deref(),
+                req.message,
+                req.mode,
+                req.expect_reply,
+            )
+            .await)
     }
 
     pub async fn assistants(&self) -> Result<Vec<AssistantEntry>, CliError> {

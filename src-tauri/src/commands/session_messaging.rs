@@ -497,6 +497,7 @@ pub async fn set_session_messaging_settings(
 mod tests {
     use super::*;
     use crate::acp::connection::ConnectionCommand;
+    use crate::acp::session_messaging::RATE_LIMIT_MAX;
     use crate::db::entities::{conversation, work_task};
     use crate::db::test_helpers::{fresh_in_memory_db, seed_conversation, seed_folder};
     use crate::models::agent::AgentType;
@@ -619,6 +620,35 @@ mod tests {
             .await
             .unwrap();
         }
+    }
+
+    /// `codeg-cli notify`: no connection, a label of its own, the first hop —
+    /// and all of its messages under one rate limit.
+    #[tokio::test]
+    async fn a_labelled_sender_without_a_connection_is_named_and_rate_limited() {
+        let f = Fixture::new().await;
+        let folder = seed_folder(&f.db, "/tmp/sm-label").await;
+        let target = f.session(folder).await;
+        let _target = f.connect("target", target).await;
+        let send = || {
+            f.service.send_message(
+                None,
+                Some("codeg-cli"),
+                Some(target),
+                None,
+                "ping".into(),
+                SiblingDeliveryMode::Queue,
+                false,
+            )
+        };
+        for _ in 0..RATE_LIMIT_MAX {
+            let sent = send().await;
+            assert!(sent.delivered, "{}", sent.detail);
+            assert_eq!(sent.hop, 1);
+        }
+        let refused = send().await;
+        assert_eq!(refused.status, SiblingMessageStatus::Refused);
+        assert!(refused.detail.contains("Too many"), "{}", refused.detail);
     }
 
     #[tokio::test]

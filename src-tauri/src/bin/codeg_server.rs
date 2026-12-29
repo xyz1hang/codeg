@@ -586,6 +586,19 @@ async fn async_main(
     // through the broker. Path is PID-scoped, so the listener owns it for
     // the lifetime of the process.
     {
+        // One instance for the agents' tools and `codeg-cli`: one rate limit.
+        let session_messaging = Arc::new(
+            codeg_lib::commands::session_messaging::DbSessionMessagingService::new(
+                Arc::new(codeg_lib::db::AppDatabase {
+                    conn: state.db.conn.clone(),
+                }),
+                Arc::new(state.connection_manager.clone_ref()),
+                session_messaging_config.clone(),
+            ),
+        );
+        state
+            .cli_runs
+            .set_session_messaging(session_messaging.clone());
         let listener = codeg_lib::acp::delegation::listener::DelegationListener::new(
             delegation_broker,
             delegation_tokens,
@@ -627,15 +640,7 @@ async fn async_main(
             Arc::new(codeg_lib::acp::result_tool::ConnectionManagerResultLookup {
                 manager: Arc::new(state.connection_manager.clone_ref()),
             }),
-            Arc::new(
-                codeg_lib::commands::session_messaging::DbSessionMessagingService::new(
-                    Arc::new(codeg_lib::db::AppDatabase {
-                        conn: state.db.conn.clone(),
-                    }),
-                    Arc::new(state.connection_manager.clone_ref()),
-                    session_messaging_config.clone(),
-                ),
-            ),
+            session_messaging,
         );
         // Bind through the service handle rather than a bare `listener.run`
         // spawn: it keeps the bind error and the accept-loop handle around, so
