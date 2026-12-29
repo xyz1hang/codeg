@@ -39,6 +39,7 @@ use crate::acp::delegation::service;
 use crate::acp::feedback::FeedbackRuntimeConfig;
 use crate::acp::question::QuestionRuntimeConfig;
 use crate::acp::session_info::SessionInfoRuntimeConfig;
+use crate::acp::session_messaging::SessionMessagingRuntimeConfig;
 use crate::app_error::AppCommandError;
 use crate::web::event_bridge::EventEmitter;
 
@@ -129,7 +130,7 @@ pub struct CodegMcpServiceStatus {
 
 /// The runtime pieces a status report reads. Bundled into one struct because
 /// they arrive from different places in each runtime (Tauri managed state vs
-/// `AppState` fields) and seven positional `&` arguments of similar type is a
+/// `AppState` fields) and eight positional `&` arguments of similar type is a
 /// silent argument-swap waiting to happen.
 pub struct CodegMcpStatusSources<'a> {
     pub broker: &'a DelegationBroker,
@@ -137,6 +138,7 @@ pub struct CodegMcpStatusSources<'a> {
     pub feedback: &'a FeedbackRuntimeConfig,
     pub question: &'a QuestionRuntimeConfig,
     pub session_info: &'a SessionInfoRuntimeConfig,
+    pub session_messaging: &'a SessionMessagingRuntimeConfig,
     pub authoring: &'a ChatAuthoringRuntimeConfig,
     pub browser: &'a BrowserToolsRuntimeConfig,
     pub computer: &'a ComputerToolsRuntimeConfig,
@@ -179,6 +181,10 @@ pub async fn codeg_mcp_service_status_core(
         CodegMcpToolGroup::group("feedback", sources.feedback.is_enabled().await),
         CodegMcpToolGroup::group("ask", sources.question.is_enabled().await),
         CodegMcpToolGroup::group("sessions", sources.session_info.is_enabled().await),
+        CodegMcpToolGroup::group(
+            "session_messaging",
+            sources.session_messaging.is_enabled().await,
+        ),
         CodegMcpToolGroup::group("automations", authoring_cfg.automations_enabled),
         CodegMcpToolGroup::group("taskboard", authoring_cfg.work_tasks_enabled),
         CodegMcpToolGroup::group("browser", browser_cfg.enabled),
@@ -237,6 +243,7 @@ pub struct CodegMcpToolGroupTargets<'a> {
     pub feedback: &'a FeedbackRuntimeConfig,
     pub question: &'a QuestionRuntimeConfig,
     pub session_info: &'a SessionInfoRuntimeConfig,
+    pub session_messaging: &'a SessionMessagingRuntimeConfig,
     pub authoring: &'a ChatAuthoringRuntimeConfig,
     pub browser: &'a BrowserToolsRuntimeConfig,
     pub computer: &'a ComputerToolsRuntimeConfig,
@@ -256,8 +263,8 @@ pub struct CodegMcpToolGroupTargets<'a> {
 /// `automations`/`taskboard`, like `browser`/`browser_eval`, are two switches
 /// over one record that sit one click apart in this very popover — a
 /// read-modify-write of the pair loses whichever flip lands first. `feedback`,
-/// `ask` and `sessions` each own a single-field record, so their existing
-/// writer is already narrow.
+/// `ask`, `sessions` and `session_messaging` each own a single-field record, so
+/// their existing writer is already narrow.
 pub async fn set_codeg_mcp_tool_group_core(
     conn: &DatabaseConnection,
     targets: CodegMcpToolGroupTargets<'_>,
@@ -268,7 +275,7 @@ pub async fn set_codeg_mcp_tool_group_core(
     use crate::commands::chat_authoring::ChatAuthoringFlag;
     use crate::commands::{
         browser_tools, chat_authoring, computer_tools, delegation, feedback, question,
-        session_info,
+        session_info, session_messaging,
     };
 
     match key {
@@ -299,6 +306,15 @@ pub async fn set_codeg_mcp_tool_group_core(
                 targets.session_info,
                 emitter,
                 session_info::SessionInfoSettings { enabled },
+            )
+            .await?;
+        }
+        "session_messaging" => {
+            session_messaging::set_session_messaging_settings_core(
+                conn,
+                targets.session_messaging,
+                emitter,
+                session_messaging::SessionMessagingSettings { enabled },
             )
             .await?;
         }
@@ -370,7 +386,7 @@ pub async fn start_codeg_mcp_service_core() -> Result<(), AppCommandError> {
 
 // -------- Tauri commands -----------------------------------------------------
 
-// Seven sources, injected positionally as Tauri managed state — see the note
+// Eight sources, injected positionally as Tauri managed state — see the note
 // on `set_codeg_mcp_tool_group`.
 #[allow(clippy::too_many_arguments)]
 #[cfg_attr(feature = "tauri-runtime", tauri::command)]
@@ -380,6 +396,10 @@ pub async fn get_codeg_mcp_service_status(
     #[cfg(feature = "tauri-runtime")] feedback: tauri::State<'_, FeedbackRuntimeConfig>,
     #[cfg(feature = "tauri-runtime")] question: tauri::State<'_, QuestionRuntimeConfig>,
     #[cfg(feature = "tauri-runtime")] session_info: tauri::State<'_, SessionInfoRuntimeConfig>,
+    #[cfg(feature = "tauri-runtime")] session_messaging: tauri::State<
+        '_,
+        SessionMessagingRuntimeConfig,
+    >,
     #[cfg(feature = "tauri-runtime")] authoring: tauri::State<'_, ChatAuthoringRuntimeConfig>,
     #[cfg(feature = "tauri-runtime")] browser: tauri::State<'_, BrowserToolsRuntimeConfig>,
     #[cfg(feature = "tauri-runtime")] computer: tauri::State<'_, ComputerToolsRuntimeConfig>,
@@ -392,6 +412,7 @@ pub async fn get_codeg_mcp_service_status(
             feedback: feedback.inner(),
             question: question.inner(),
             session_info: session_info.inner(),
+            session_messaging: session_messaging.inner(),
             authoring: authoring.inner(),
             browser: browser.inner(),
             computer: computer.inner(),
@@ -410,7 +431,7 @@ pub async fn start_codeg_mcp_service() -> Result<(), AppCommandError> {
     start_codeg_mcp_service_core().await
 }
 
-// Seven runtime configs plus the db, the app handle and the two payload fields.
+// Eight runtime configs plus the db, the app handle and the two payload fields.
 // Tauri injects managed state positionally, so these cannot be bundled the way
 // `CodegMcpToolGroupTargets` bundles them for the `_core` helper below.
 #[allow(clippy::too_many_arguments)]
@@ -422,6 +443,10 @@ pub async fn set_codeg_mcp_tool_group(
     #[cfg(feature = "tauri-runtime")] feedback: tauri::State<'_, FeedbackRuntimeConfig>,
     #[cfg(feature = "tauri-runtime")] question: tauri::State<'_, QuestionRuntimeConfig>,
     #[cfg(feature = "tauri-runtime")] session_info: tauri::State<'_, SessionInfoRuntimeConfig>,
+    #[cfg(feature = "tauri-runtime")] session_messaging: tauri::State<
+        '_,
+        SessionMessagingRuntimeConfig,
+    >,
     #[cfg(feature = "tauri-runtime")] authoring: tauri::State<'_, ChatAuthoringRuntimeConfig>,
     #[cfg(feature = "tauri-runtime")] browser: tauri::State<'_, BrowserToolsRuntimeConfig>,
     #[cfg(feature = "tauri-runtime")] computer: tauri::State<'_, ComputerToolsRuntimeConfig>,
@@ -440,6 +465,7 @@ pub async fn set_codeg_mcp_tool_group(
                 feedback: feedback.inner(),
                 question: question.inner(),
                 session_info: session_info.inner(),
+                session_messaging: session_messaging.inner(),
                 authoring: authoring.inner(),
                 browser: browser.inner(),
                 computer: computer.inner(),
@@ -484,6 +510,7 @@ mod tests {
         feedback: FeedbackRuntimeConfig,
         question: QuestionRuntimeConfig,
         session_info: SessionInfoRuntimeConfig,
+        session_messaging: SessionMessagingRuntimeConfig,
         authoring: ChatAuthoringRuntimeConfig,
         browser: BrowserToolsRuntimeConfig,
         computer: ComputerToolsRuntimeConfig,
@@ -500,6 +527,7 @@ mod tests {
                 feedback: FeedbackRuntimeConfig::new(),
                 question: QuestionRuntimeConfig::new(),
                 session_info: SessionInfoRuntimeConfig::new(),
+                session_messaging: SessionMessagingRuntimeConfig::new(),
                 authoring: ChatAuthoringRuntimeConfig::new(),
                 browser: BrowserToolsRuntimeConfig::new(),
                 computer: ComputerToolsRuntimeConfig::new(),
@@ -513,6 +541,7 @@ mod tests {
                 feedback: &self.feedback,
                 question: &self.question,
                 session_info: &self.session_info,
+                session_messaging: &self.session_messaging,
                 authoring: &self.authoring,
                 browser: &self.browser,
                 computer: &self.computer,
@@ -536,6 +565,7 @@ mod tests {
                     feedback: &self.feedback,
                     question: &self.question,
                     session_info: &self.session_info,
+                    session_messaging: &self.session_messaging,
                     authoring: &self.authoring,
                     browser: &self.browser,
                     computer: &self.computer,

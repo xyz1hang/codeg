@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use chrono::Utc;
 use sea_orm::{
@@ -7,7 +7,7 @@ use sea_orm::{
 };
 
 use crate::db::entities::conversation::ConversationKind;
-use crate::db::entities::{conversation, folder};
+use crate::db::entities::{automation_run, conversation, folder, work_task};
 use crate::db::error::DbError;
 use crate::db::service::conversation_tag_service;
 use crate::models::inbox::UnreadFinishedCounts;
@@ -2048,9 +2048,9 @@ fn active_folder_ids_subquery() -> sea_orm::sea_query::SelectStatement {
 
 /// List active (non-deleted) `Regular` conversations sharing `external_id`,
 /// newest activity first, excluding conversations inside soft-deleted folders.
-/// Multiple `Regular` rows can share an `external_id` (across agents, or after
-/// a session fork); non-`Regular` kinds (`Chat`, `Loop`, `Delegate`,
-/// `Personal`, `Ask`, `Check`) are excluded.
+/// `Regular` rows of different agents can share an `external_id` (the index is
+/// unique per `(external_id, agent_type)`); non-`Regular` kinds (`Chat`, `Loop`,
+/// `Delegate`, `Personal`, `Ask`, `Check`) are excluded.
 #[codeg_macros::boxed_async]
 pub async fn list_regular_by_external_id(
     conn: &DatabaseConnection,
@@ -2099,6 +2099,40 @@ pub async fn list_regular_recent(
         .all(conn)
         .await?;
     Ok(rows.into_iter().map(conv_to_summary).collect())
+}
+
+/// The conversations a board task or an automation run is driving right now.
+/// Their turns are the engine's: nobody else's message may start one.
+#[codeg_macros::boxed_async]
+pub async fn engine_owned_conversation_ids(
+    conn: &DatabaseConnection,
+) -> Result<HashSet<i32>, DbError> {
+    use work_task::WorkTaskStatus;
+
+    let tasks: Vec<Option<i32>> = work_task::Entity::find()
+        .select_only()
+        .column(work_task::Column::ConversationId)
+        .filter(work_task::Column::ConversationId.is_not_null())
+        // `todo` and `review` are the user's to act on, not the engine's.
+        .filter(work_task::Column::Status.is_in([
+            WorkTaskStatus::Queued,
+            WorkTaskStatus::Preparing,
+            WorkTaskStatus::Running,
+            WorkTaskStatus::AwaitingInput,
+            WorkTaskStatus::Merging,
+        ]))
+        .into_tuple()
+        .all(conn)
+        .await?;
+    let runs: Vec<Option<i32>> = automation_run::Entity::find()
+        .select_only()
+        .column(automation_run::Column::ConversationId)
+        .filter(automation_run::Column::ConversationId.is_not_null())
+        .filter(automation_run::Column::Status.eq(automation_run::AutomationRunStatus::Running))
+        .into_tuple()
+        .all(conn)
+        .await?;
+    Ok(tasks.into_iter().chain(runs).flatten().collect())
 }
 
 /// Look up a child conversation by its `delegation_call_id` (the broker's

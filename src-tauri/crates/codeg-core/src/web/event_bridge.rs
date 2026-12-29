@@ -250,6 +250,12 @@ pub const QUESTION_SETTINGS_CHANGED_EVENT: &str = "question-settings://changed";
 /// backend broadcast. Payload: `SessionInfoSettings` (`{ "enabled": bool }`).
 pub const SESSION_INFO_SETTINGS_CHANGED_EVENT: &str = "session-info-settings://changed";
 
+/// Global side-channel announcing a session-messaging enable/disable
+/// (`list_sessions` / `send_session_message`), for the same reason as
+/// [`SESSION_INFO_SETTINGS_CHANGED_EVENT`]. Payload: `SessionMessagingSettings`
+/// (`{ "enabled": bool }`).
+pub const SESSION_MESSAGING_SETTINGS_CHANGED_EVENT: &str = "session-messaging-settings://changed";
+
 /// Global side-channel announcing a browser-tools enable/disable
 /// (`browser_list_tabs` / `browser_snapshot`). Same cross-window rationale as
 /// [`SESSION_INFO_SETTINGS_CHANGED_EVENT`]. Payload: `BrowserToolsSettings`

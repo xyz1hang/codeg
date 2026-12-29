@@ -31,6 +31,7 @@ pub const PORTABLE_PREFERENCE_KEYS: &[&str] = &[
     "feedback.enabled",
     "question.enabled",
     "session_info.enabled",
+    "session_messaging.enabled",
     "chat_authoring.automations_enabled",
     "chat_authoring.work_tasks_enabled",
     // Chat channel behavior that carries no credential.
