@@ -3005,6 +3005,7 @@ mod tests {
             config_fingerprint: String::new(),
             last_observed_fingerprint: String::new(),
             child_pid: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            sibling_inbox: Default::default(),
         }
     }
 

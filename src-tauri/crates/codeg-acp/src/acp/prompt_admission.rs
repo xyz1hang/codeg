@@ -130,6 +130,7 @@ pub const MAX_READMISSIONS: usize = 3;
 pub struct PromptSource {
     origin: Option<Origin>,
     supersedes: Vec<PromptHandle>,
+    sibling_hop: Option<u8>,
 }
 
 impl PromptSource {
@@ -137,6 +138,7 @@ impl PromptSource {
         Self {
             origin: Some(origin),
             supersedes: Vec::new(),
+            sibling_hop: None,
         }
     }
 
@@ -171,6 +173,16 @@ impl PromptSource {
         Self::of(Origin::Delegation)
     }
 
+    /// A sibling session push message (`send_session_message`) carrying a
+    /// host-internal hop counter while keeping wire `Origin::Delegation`.
+    pub fn sibling_session(hop: u8) -> Self {
+        Self {
+            origin: Some(Origin::Delegation),
+            supersedes: Vec::new(),
+            sibling_hop: Some(hop),
+        }
+    }
+
     /// A headless `codeg-cli run`.
     pub fn cli() -> Self {
         Self::of(Origin::Cli)
@@ -187,6 +199,7 @@ impl PromptSource {
         Self {
             origin: None,
             supersedes: Vec::new(),
+            sibling_hop: None,
         }
     }
 
@@ -204,6 +217,12 @@ impl PromptSource {
     /// sees ([`Self::internal`]).
     pub fn origin(&self) -> Option<&Origin> {
         self.origin.as_ref()
+    }
+
+    /// Host-internal sibling forwarding hop if this prompt came from a sibling
+    /// session message.
+    pub fn sibling_hop(&self) -> Option<u8> {
+        self.sibling_hop
     }
 
     /// The handles this send takes the place of.
@@ -239,6 +258,7 @@ impl PromptSource {
         Self {
             origin: self.origin.clone(),
             supersedes: Vec::new(),
+            sibling_hop: self.sibling_hop,
         }
     }
 }
@@ -1648,6 +1668,11 @@ pub fn release_prompt_handles(handles: &[PromptHandle]) {
         kept.remove(handle);
     }
     HANDLE_COUNT.store(kept.len(), Ordering::Relaxed);
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+pub fn kept_handle_count() -> usize {
+    HANDLE_COUNT.load(Ordering::Relaxed)
 }
 
 /// Whether every activation `admission` depends on is still current — the

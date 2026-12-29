@@ -900,6 +900,23 @@ pub struct SessionState {
     /// not part of the client-visible snapshot.
     pub turn_in_flight: bool,
 
+    /// Sibling forwarding hop of the currently active turn (`0` for human or
+    /// non-sibling turns). Reset to `0` on `Origin::User` / non-sibling turns
+    /// and on `TurnComplete` (when `!agent_initiated_turn`), set to `hop` on
+    /// sibling wake/drain, and bumped via `max` on sibling `Steer`.
+    /// Backend-internal; not serialized.
+    pub active_turn_sibling_hop: u8,
+
+    /// Monotonic counter incremented when a `TurnComplete` settles cleanly with
+    /// `stop_reason == "end_turn"` and `!turn_in_flight`. Used by the sibling
+    /// queue drainer to ensure `"cancelled"` or other non-`end_turn` stops
+    /// never trigger a drain. Backend-internal; not serialized.
+    pub end_turn_seq: u64,
+
+    /// Notified whenever `end_turn_seq` advances (`stop_reason == "end_turn"`
+    /// and `!turn_in_flight`), waking any per-connection sibling queue drainer.
+    pub sibling_end_turn_notify: Arc<tokio::sync::Notify>,
+
     /// Whether the open turn is one the AGENT started on its own (Grok's
     /// follow-up to a background workflow, Codex's `/goal` continuation),
     /// which the idle loop renders as a turn so its content isn't dropped
@@ -1187,6 +1204,9 @@ impl SessionState {
             pending_user_message: None,
             pending_user_message_started_at: None,
             turn_in_flight: false,
+            active_turn_sibling_hop: 0,
+            end_turn_seq: 0,
+            sibling_end_turn_notify: Arc::new(tokio::sync::Notify::new()),
             agent_initiated_turn: false,
             turns_completed: 0,
             cancel_applied_for_turn: None,
@@ -1888,12 +1908,17 @@ impl SessionState {
                 // flag then belongs to a prompt admitted while it ran.
                 if !self.agent_initiated_turn {
                     self.turn_in_flight = false;
+                    self.active_turn_sibling_hop = 0;
                 }
                 self.agent_initiated_turn = false;
                 // Same edge, the identity half: anyone holding "the turn I was
                 // admitted against" can now see that it is gone, even if a new
                 // turn sets `turn_in_flight` again before they look.
                 self.turns_completed = self.turns_completed.saturating_add(1);
+                if !self.turn_in_flight && stop_reason == "end_turn" {
+                    self.end_turn_seq = self.end_turn_seq.saturating_add(1);
+                    self.sibling_end_turn_notify.notify_one();
+                }
                 // NOTE: `active_delegations` is intentionally NOT cleared here.
                 // A running delegation's child runs in the background long after
                 // the parent's `delegate_to_agent` tool call returns and this

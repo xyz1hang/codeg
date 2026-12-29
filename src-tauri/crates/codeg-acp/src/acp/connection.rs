@@ -1842,6 +1842,9 @@ pub struct AgentConnection {
     /// the tree without waiting, so the agent may still be alive and still
     /// needs the backstop.
     pub child_pid: Arc<std::sync::atomic::AtomicU32>,
+    /// Per-connection FIFO inbox for queued sibling session messages; dropping
+    /// the connection cancels its drainer and releases any held `PromptHandle`s.
+    pub sibling_inbox: crate::acp::manager::SiblingInbox,
 }
 
 /// Build an AcpAgent from registry metadata.
@@ -3718,6 +3721,7 @@ pub async fn spawn_agent_connection(
             last_observed_fingerprint: config_fingerprint.clone(),
             config_fingerprint,
             child_pid,
+            sibling_inbox: Default::default(),
         },
     );
 

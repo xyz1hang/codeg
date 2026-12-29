@@ -1697,3 +1697,153 @@ async fn admission_receipt_is_delivered_with_extension_frames_attached() {
     assert_eq!(tail.last(), Some(&text(&operation)));
     revoke(h, &by);
 }
+
+#[tokio::test]
+async fn sibling_queue_on_busy_connection_admits_at_enqueue_and_drains_on_end_turn() {
+    use codeg_acp::acp::types::AcpEvent;
+    use codeg_protocol::acp::session_messaging::{SiblingDeliveryMode, SiblingMessageStatus};
+
+    let (_serial, h) = setup().await;
+    let by = publish(h, "acme.sib", "s1");
+    h.hooks
+        .on_prompt(prompt_with_hidden_context(&by, "sibling-ext-ctx"));
+    let mut conn = connection("x2-sib-queue", true).await;
+    let conv_id = test_helpers::seed_conversation(&conn.db, conn.folder_id, AgentType::ClaudeCode)
+        .await;
+    conn.mgr.install_selection_db(conn.db.conn.clone());
+    let state = conn.mgr.get_state(&conn.id).await.expect("registered");
+    {
+        let mut s = state.write().await;
+        s.conversation_id = Some(conv_id);
+        s.folder_id = Some(conn.folder_id);
+        s.turn_in_flight = true;
+    }
+
+    let before_calls = calls(h);
+    let outcome = conn
+        .mgr
+        .deliver_sibling_message(
+            conv_id,
+            Some("Ext Sibling".into()),
+            2,
+            "<sibling-session-message>ext-queued</sibling-session-message>".into(),
+            SiblingDeliveryMode::Queue,
+        )
+        .await;
+
+    assert!(outcome.delivered);
+    assert_eq!(outcome.status, SiblingMessageStatus::Queued);
+    assert_eq!(outcome.queue_position, Some(1));
+    assert_eq!(
+        calls(h),
+        before_calls + 1,
+        "prompt.before must run synchronously at enqueue time"
+    );
+    assert_eq!(last_input(h).origin, Origin::Delegation);
+    assert!(conn.prompts().is_empty(), "must not dispatch while busy");
+
+    // On end_turn, the queued handle drains automatically.
+    state.write().await.apply_event(&AcpEvent::TurnComplete {
+        origin: Default::default(),
+        session_id: "ext-sib".into(),
+        stop_reason: "end_turn".into(),
+        agent_type: "claude_code".into(),
+    });
+
+    let cmd = tokio::time::timeout(Duration::from_secs(2), conn.rx.recv())
+        .await
+        .expect("drain dispatches within timeout")
+        .expect("prompt command");
+    match cmd {
+        ConnectionCommand::Prompt {
+            blocks,
+            extension_frames,
+            ..
+        } => {
+            assert_eq!(
+                texts(&blocks),
+                "<sibling-session-message>ext-queued</sibling-session-message>"
+            );
+            assert_eq!(
+                extension_frames.len(),
+                1,
+                "admitted hidden context frame must survive until drain"
+            );
+        }
+        _ => panic!("expected Prompt on drain"),
+    }
+    assert_eq!(conn.mgr.active_turn_sibling_hop(&conn.id).await, 2);
+    revoke(h, &by);
+}
+
+#[tokio::test]
+async fn sibling_queue_extension_denial_fails_synchronously_at_enqueue() {
+    use codeg_protocol::acp::session_messaging::{SiblingDeliveryMode, SiblingMessageStatus};
+
+    let (_serial, h) = setup().await;
+    let by = publish(h, "acme.sib", "s-deny");
+    h.hooks.on_prompt(prompt_denied(&by, "blocked by policy"));
+    let conn = connection("x2-sib-deny", false).await;
+    let state = conn.mgr.get_state(&conn.id).await.expect("registered");
+    {
+        let mut s = state.write().await;
+        s.conversation_id = Some(501);
+        s.turn_in_flight = true;
+    }
+
+    let before_calls = calls(h);
+    let outcome = conn
+        .mgr
+        .deliver_sibling_message(
+            501,
+            None,
+            1,
+            "<sibling-session-message>denied</sibling-session-message>".into(),
+            SiblingDeliveryMode::Queue,
+        )
+        .await;
+
+    assert!(!outcome.delivered);
+    assert_eq!(outcome.status, SiblingMessageStatus::Refused);
+    assert_eq!(outcome.queue_position, None);
+    assert!(outcome.detail.contains("blocked by policy"));
+    assert_eq!(calls(h), before_calls + 1);
+    assert_eq!(conn.mgr.sibling_queue_len(&conn.id).await, 0);
+    revoke(h, &by);
+}
+
+#[tokio::test]
+async fn sibling_teardown_releases_queued_prompt_handles() {
+    use codeg_protocol::acp::session_messaging::{SiblingDeliveryMode, SiblingMessageStatus};
+
+    let (_serial, h) = setup().await;
+    let by = publish(h, "acme.sib", "s-drop");
+    h.hooks
+        .on_prompt(prompt_with_hidden_context(&by, "drop-ctx"));
+    let conn = connection("x2-sib-drop", false).await;
+    let state = conn.mgr.get_state(&conn.id).await.expect("registered");
+    {
+        let mut s = state.write().await;
+        s.conversation_id = Some(502);
+        s.turn_in_flight = true;
+    }
+
+    let handles_before = prompt_admission::kept_handle_count();
+    let outcome = conn
+        .mgr
+        .deliver_sibling_message(
+            502,
+            None,
+            1,
+            "<sibling-session-message>drop-me</sibling-session-message>".into(),
+            SiblingDeliveryMode::Queue,
+        )
+        .await;
+    assert_eq!(outcome.status, SiblingMessageStatus::Queued);
+    assert_eq!(prompt_admission::kept_handle_count(), handles_before + 1);
+
+    // Removing the connection drops its sibling_inbox and releases held handles.
+    conn.mgr.connections.lock().await.remove(&conn.id);
+    assert_eq!(prompt_admission::kept_handle_count(), handles_before);
+    revoke(h, &by);
+}
