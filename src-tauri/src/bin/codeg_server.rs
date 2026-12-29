@@ -619,6 +619,7 @@ async fn async_main(
             Arc::new(codeg_lib::acp::result_tool::ConnectionManagerResultLookup {
                 manager: Arc::new(state.connection_manager.clone_ref()),
             }),
+            Arc::new(codeg_lib::acp::session_messaging::NoopSessionMessagingAccess),
         );
         // Bind through the service handle rather than a bare `listener.run`
         // spawn: it keeps the bind error and the accept-loop handle around, so

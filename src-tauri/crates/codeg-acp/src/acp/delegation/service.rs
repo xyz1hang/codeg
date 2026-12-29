@@ -503,6 +503,7 @@ mod tests {
             Arc::new(Stub),
             Arc::new(crate::acp::computer_tools::NoComputerDesktop),
             Arc::new(crate::acp::result_tool::NoResultTool),
+            Arc::new(crate::acp::session_messaging::NoopSessionMessagingAccess),
         );
         DelegationService::new(listener, socket_path)
     }

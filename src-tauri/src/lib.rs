@@ -1450,6 +1450,9 @@ mod tauri_app {
                                 manager: std::sync::Arc::new(cm_state.clone_ref()),
                             },
                         ),
+                        std::sync::Arc::new(
+                            crate::acp::session_messaging::NoopSessionMessagingAccess,
+                        ),
                     );
                     // Bind through the service handle rather than a bare
                     // `listener.run` spawn: it keeps the bind error and the

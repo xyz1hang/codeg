@@ -241,6 +241,7 @@ pub fn build_delegation_stack(
         feedback: feedback.clone(),
         ask: ask.clone(),
         sessions: sessions.clone(),
+        session_messaging: crate::acp::session_messaging::SessionMessagingRuntimeConfig::new(),
         authoring: authoring.clone(),
         browser: browser.clone(),
         computer: computer.clone(),

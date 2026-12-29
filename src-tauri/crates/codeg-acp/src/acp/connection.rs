@@ -3358,6 +3358,8 @@ pub struct SpawnSeed {
     pub cli_root: Option<crate::cli_run::RootSeed>,
     /// The personal agent's own connection.
     pub personal_agent: bool,
+    /// A delegation child spawned by `ConnectionManagerSpawner`.
+    pub delegation_child: bool,
     /// The extensions' part of this launch (`ext_launch`): why it is started,
     /// and what `session.open.before` decided. `Default`: none.
     pub launch: crate::acp::ext_launch::LaunchExtensions,
@@ -3470,6 +3472,7 @@ pub async fn spawn_agent_connection(
     // The personal agent's connection, the same way: its tool group is decided
     // by the injection below, which reads this.
     initial_state.personal_agent = seed.personal_agent;
+    initial_state.delegation_child = seed.delegation_child;
     // What the extensions' session events name before the first prompt links
     // the row (resuming a saved conversation).
     initial_state.opened_conversation_id = seed.conversation_id;
@@ -10451,6 +10454,11 @@ pub struct DelegationInjection {
     /// is on, and the companion's `--features` lists `sessions` to expose the
     /// `get_session_info` tool. No teardown handle (the lookup is stateless).
     pub sessions: crate::acp::session_info::SessionInfoRuntimeConfig,
+    /// Hot-swappable "is sibling session messaging enabled?" flag. Read at
+    /// injection time alongside the others so `codeg-mcp` exposes
+    /// `list_sessions` and `send_session_message` when `session_messaging` is
+    /// enabled for interactive, host-tooled sessions.
+    pub session_messaging: crate::acp::session_messaging::SessionMessagingRuntimeConfig,
     /// Hot-swappable chat-authoring flags (`create_automation` /
     /// `create_work_task`). Read at injection time like the others so the
     /// companion's `--features` lists `automations` / `taskboard`. Unlike the
@@ -10571,6 +10579,7 @@ struct CompanionFeatureFlags {
     feedback: bool,
     ask: bool,
     sessions: bool,
+    session_messaging: bool,
     /// Per-spawn (task-engine launches only), not a settings toggle — on its own
     /// it still injects the companion so a task session always has its reporting
     /// tools.
@@ -10621,6 +10630,9 @@ fn companion_features_arg(flags: CompanionFeatureFlags) -> Option<String> {
     }
     if flags.sessions {
         features.push("sessions");
+    }
+    if flags.session_messaging {
+        features.push("session_messaging");
     }
     if flags.tasks {
         features.push("tasks");
@@ -10686,6 +10698,10 @@ struct LaunchGroups {
     /// delegation or board-authoring ones: it hands work out only through its
     /// own dispatch tool, which the runtime (not this connection) owns.
     personal_agent: bool,
+    /// Spawned as a delegation child via `ConnectionManagerSpawner`.
+    delegation_child: bool,
+    /// Part of a headless `codeg-cli` run.
+    cli_run: bool,
     /// The agent, when extension tools may be offered: a session launch
     /// (extensions plan §7.7). Whether there are any is `ext_tools`'s answer.
     extension_tools: Option<AgentType>,
@@ -10807,6 +10823,13 @@ where
         feedback: feedback_enabled && !groups.personal_agent,
         ask: injection.ask.is_enabled().await,
         sessions: injection.sessions.is_enabled().await,
+        session_messaging: injection.session_messaging.is_enabled().await
+            && host_tools.hosts_channels()
+            && !groups.personal_agent
+            && !groups.delegation_child
+            && !groups.tasks
+            && !groups.result
+            && !groups.cli_run,
         tasks: groups.tasks,
         result: groups.result,
         automations: authoring.automations_enabled && !groups.personal_agent,
@@ -11964,6 +11987,9 @@ async fn run_connection(
                             tasks: s.owner_window_label == "work_task",
                             result: s.cli_output_schema.is_some(),
                             personal_agent: s.personal_agent,
+                            delegation_child: s.delegation_child,
+                            cli_run: s.cli_run.is_some()
+                                || s.owner_window_label == crate::cli_run::CLI_OWNER_LABEL,
                             extension_tools: launch
                                 .offers_extension_tools()
                                 .then_some(agent_type),
@@ -56400,6 +56426,7 @@ mod tests {
             feedback: crate::acp::feedback::FeedbackRuntimeConfig::new(),
             ask: crate::acp::question::QuestionRuntimeConfig::new(),
             sessions: crate::acp::session_info::SessionInfoRuntimeConfig::new(),
+            session_messaging: crate::acp::session_messaging::SessionMessagingRuntimeConfig::new(),
             authoring: crate::acp::chat_authoring::ChatAuthoringRuntimeConfig::new(),
             browser: crate::acp::browser_tools::BrowserToolsRuntimeConfig::new(),
             computer: crate::acp::computer_tools::ComputerToolsRuntimeConfig::new(),
@@ -56472,6 +56499,8 @@ mod tests {
                 tasks: false,
                 result: true,
                 personal_agent: false,
+                delegation_child: false,
+                cli_run: true,
                 extension_tools: None,
             },
             HostToolsPolicy::Agent,
@@ -56687,6 +56716,11 @@ mod tests {
         assert_eq!(only(|f| f.ask = true), Some("ask".to_string()));
         // Sessions only — likewise injects the companion on its own.
         assert_eq!(only(|f| f.sessions = true), Some("sessions".to_string()));
+        // Session messaging only — likewise injects the companion on its own.
+        assert_eq!(
+            only(|f| f.session_messaging = true),
+            Some("session_messaging".to_string())
+        );
         // Per-spawn tasks group: injects alone.
         assert_eq!(only(|f| f.tasks = true), Some("tasks".to_string()));
         // So does the per-spawn result group of a `codeg-cli` run's root.
@@ -56708,6 +56742,7 @@ mod tests {
                 feedback: true,
                 ask: true,
                 sessions: true,
+                session_messaging: true,
                 tasks: true,
                 result: true,
                 automations: true,
@@ -56720,8 +56755,9 @@ mod tests {
                 computer_clipboard: true,
             }),
             Some(
-                "delegation,feedback,ask,sessions,tasks,result,automations,taskboard,\
-                 personal_agent,browser,browser_eval,computer,computer_launch,computer_clipboard"
+                "delegation,feedback,ask,sessions,session_messaging,tasks,result,automations,\
+                 taskboard,personal_agent,browser,browser_eval,computer,computer_launch,\
+                 computer_clipboard"
                     .to_string()
             )
         );
@@ -56745,6 +56781,127 @@ mod tests {
                 f.browser_eval = true;
             }),
             Some("browser,browser_eval".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn companion_features_withholds_session_messaging_for_sandboxed_and_engine_launches() {
+        let injection = test_delegation_injection(
+            Arc::new(TestAllAgentsAvailable) as Arc<dyn AgentAvailabilityLookup>
+        );
+        injection
+            .session_messaging
+            .set(crate::acp::session_messaging::SessionMessagingConfig { enabled: true })
+            .await;
+
+        let launch_features = |groups: LaunchGroups, host_tools: HostToolsPolicy| {
+            let injection = injection.clone();
+            async move {
+                let mut servers: Vec<McpServer> = Vec::new();
+                let injected = inject_codeg_mcp_with_binary_locator(
+                    &mut servers,
+                    &injection,
+                    "conn-test",
+                    std::path::Path::new("/tmp"),
+                    groups,
+                    host_tools,
+                    || Some(PathBuf::from("/opt/codeg/codeg-mcp")),
+                )
+                .await;
+                if injected.is_none() {
+                    return Vec::new();
+                }
+                let McpServer::Stdio(server) = &servers[0] else {
+                    panic!("expected stdio server: {servers:?}");
+                };
+                server
+                    .args
+                    .iter()
+                    .skip_while(|a| a.as_str() != "--features")
+                    .nth(1)
+                    .map(|raw| raw.split(',').map(str::to_string).collect::<Vec<_>>())
+                    .unwrap_or_default()
+            }
+        };
+
+        // 1. Normal interactive launch with hosts_channels() == true -> includes session_messaging.
+        let normal = launch_features(LaunchGroups::default(), HostToolsPolicy::Default).await;
+        assert!(
+            normal.iter().any(|f| f == "session_messaging"),
+            "expected session_messaging in {normal:?}"
+        );
+
+        // 2. HostToolsPolicy::Agent -> withheld.
+        let sandboxed = launch_features(LaunchGroups::default(), HostToolsPolicy::Agent).await;
+        assert!(
+            !sandboxed.iter().any(|f| f == "session_messaging"),
+            "HostToolsPolicy::Agent must withhold session_messaging: {sandboxed:?}"
+        );
+
+        // 3. personal_agent == true -> withheld.
+        let pa = launch_features(
+            LaunchGroups {
+                personal_agent: true,
+                ..Default::default()
+            },
+            HostToolsPolicy::Default,
+        )
+        .await;
+        assert!(!pa.iter().any(|f| f == "session_messaging"), "{pa:?}");
+
+        // 4. delegation_child == true -> withheld.
+        let child = launch_features(
+            LaunchGroups {
+                delegation_child: true,
+                ..Default::default()
+            },
+            HostToolsPolicy::Default,
+        )
+        .await;
+        assert!(!child.iter().any(|f| f == "session_messaging"), "{child:?}");
+
+        // 5. tasks == true -> withheld.
+        let tasks = launch_features(
+            LaunchGroups {
+                tasks: true,
+                ..Default::default()
+            },
+            HostToolsPolicy::Default,
+        )
+        .await;
+        assert!(!tasks.iter().any(|f| f == "session_messaging"), "{tasks:?}");
+
+        // 6. result == true -> withheld.
+        let result = launch_features(
+            LaunchGroups {
+                result: true,
+                ..Default::default()
+            },
+            HostToolsPolicy::Default,
+        )
+        .await;
+        assert!(!result.iter().any(|f| f == "session_messaging"), "{result:?}");
+
+        // 7. cli_run == true -> withheld.
+        let cli = launch_features(
+            LaunchGroups {
+                cli_run: true,
+                ..Default::default()
+            },
+            HostToolsPolicy::Default,
+        )
+        .await;
+        assert!(!cli.iter().any(|f| f == "session_messaging"), "{cli:?}");
+
+        // 8. Disabled in runtime config -> withheld even on normal launch.
+        injection
+            .session_messaging
+            .set(crate::acp::session_messaging::SessionMessagingConfig { enabled: false })
+            .await;
+        let disabled = launch_features(LaunchGroups::default(), HostToolsPolicy::Default).await;
+        assert!(
+            !disabled.iter().any(|f| f == "session_messaging"),
+            "{disabled:?}"
         );
     }
 

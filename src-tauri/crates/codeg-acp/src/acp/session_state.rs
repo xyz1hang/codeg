@@ -1024,6 +1024,11 @@ pub struct SessionState {
     /// delegation child. Never on the snapshot.
     pub personal_agent: bool,
 
+    /// True when this connection was spawned as a delegation child (via
+    /// `ConnectionManagerSpawner`). Used at MCP injection time to withhold
+    /// `session_messaging` so delegated sub-agents stay scoped to their task.
+    pub delegation_child: bool,
+
     /// The personal agent's replies, built from the events of the prompts its
     /// engine tagged (see [`crate::acp::reply_turn`]). Opened when such a
     /// prompt starts, fed by [`Self::apply_event`] under the write lock,
@@ -1220,6 +1225,7 @@ impl SessionState {
             cli_run: None,
             cli_output_schema: None,
             personal_agent: false,
+            delegation_child: false,
             reply_turns: Default::default(),
             turn_status_claim: None,
             pending_extension_instructions: Vec::new(),

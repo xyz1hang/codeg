@@ -7938,9 +7938,9 @@ impl crate::acp::delegation::spawner::ConnectionSpawner for ConnectionManagerSpa
         .await
         .map_err(|e| SpawnerError::Spawn(e.to_string()))?;
 
-        let connection_id = self
+        let outcome = self
             .manager
-            .spawn_agent(
+            .spawn_agent_seeded(
                 crate::acp::ext_launch::LaunchPurpose::Session,
                 agent_type,
                 effective_working_dir,
@@ -7950,9 +7950,14 @@ impl crate::acp::delegation::spawner::ConnectionSpawner for ConnectionManagerSpa
                 emitter,
                 preferred_mode_id,
                 preferred_config_values,
+                crate::acp::connection::SpawnSeed {
+                    delegation_child: true,
+                    ..Default::default()
+                },
             )
             .await
             .map_err(|e| SpawnerError::Spawn(e.to_string()))?;
+        let connection_id = outcome.connection_id;
         // A fresh session is always a new connection. The broker sends the
         // child's prompt only after this returns, so the tag is in place first.
         self.manager
@@ -8135,7 +8140,7 @@ impl crate::acp::delegation::spawner::ConnectionSpawner for ConnectionManagerSpa
         // past it.
         let outcome = self
             .manager
-            .spawn_agent_with_outcome(
+            .spawn_agent_seeded(
                 crate::acp::ext_launch::LaunchPurpose::Session,
                 agent_type,
                 effective_working_dir,
@@ -8145,6 +8150,10 @@ impl crate::acp::delegation::spawner::ConnectionSpawner for ConnectionManagerSpa
                 emitter,
                 preferred_mode_id,
                 preferred_config_values,
+                crate::acp::connection::SpawnSeed {
+                    delegation_child: true,
+                    ..Default::default()
+                },
             )
             .await
             .map_err(|e| SpawnerError::Spawn(e.to_string()))?;
