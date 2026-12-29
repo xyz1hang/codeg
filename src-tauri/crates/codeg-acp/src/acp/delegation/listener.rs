@@ -810,6 +810,29 @@ impl DelegationListener {
                     outcome: Value::Null,
                 }
             }
+            // Temporary stubs until Task 4 wires `SessionMessagingAccess`.
+            BrokerMessage::ListSessions(_) => BrokerResponse {
+                outcome: serde_json::json!({
+                    "error": "session_messaging_not_wired",
+                    "detail": "session messaging is not wired yet"
+                }),
+            },
+            BrokerMessage::SendSessionMessage(_) => {
+                let outcome = codeg_protocol::acp::session_messaging::SiblingMessageOutcome {
+                    delivered: false,
+                    status: codeg_protocol::acp::session_messaging::SiblingMessageStatus::Refused,
+                    target_session_id: None,
+                    target_title: None,
+                    hop: 0,
+                    queue_position: None,
+                    detail: "session messaging is not wired yet".into(),
+                };
+                BrokerResponse {
+                    outcome: serde_json::to_value(&outcome).map_err(|e| {
+                        std::io::Error::new(std::io::ErrorKind::InvalidData, format!("encode: {e}"))
+                    })?,
+                }
+            }
         };
         write_frame(conn, &resp).await?;
         Ok(())
