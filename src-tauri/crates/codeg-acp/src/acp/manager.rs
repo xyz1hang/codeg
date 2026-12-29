@@ -35,7 +35,7 @@ use crate::db::entities::conversation::{self, ConversationKind, ConversationStat
 use crate::db::service::conversation_service;
 use crate::db::AppDatabase;
 use crate::models::agent::AgentType;
-use crate::acp::emit::{emit_with_state, emit_with_state_gated};
+use crate::acp::emit::{emit_with_state, emit_with_state_built};
 use crate::acp::feedback::FeedbackSubmitOutcome;
 use crate::acp::prompt_admission::{
     self, AdmissionDecision, AdmissionError, PromptAdmission, PromptAdmissionRequest,
@@ -5469,12 +5469,13 @@ impl ConnectionManager {
             return Self::sibling_offline(target_conversation_id, target_title, hop);
         };
 
-        let is_busy = match self.get_state(&conn_id).await {
+        let (is_busy, observed_end_turn_seq) = match self.get_state(&conn_id).await {
             Some(state) => {
                 let s = state.read().await;
-                s.turn_in_flight
+                let busy = s.turn_in_flight
                     || matches!(s.status, ConnectionStatus::Prompting)
-                    || s.rewind_hold.is_some()
+                    || s.rewind_hold.is_some();
+                (busy, s.end_turn_seq)
             }
             None => return Self::sibling_offline(target_conversation_id, target_title, hop),
         };
@@ -5514,7 +5515,7 @@ impl ConnectionManager {
                 }
                 SiblingWakeOutcome::Busy => {
                     // Concurrent turn started before we acquired the gate; fall
-                    // through to the busy delivery path.
+                    // through to the busy delivery path keeping `observed_end_turn_seq`.
                 }
             }
         }
@@ -5544,12 +5545,6 @@ impl ConnectionManager {
                             );
                         }
                     };
-                    if let Some(state) = self.get_state(&conn_id).await {
-                        let mut s = state.write().await;
-                        if s.turn_in_flight {
-                            s.active_turn_sibling_hop = s.active_turn_sibling_hop.max(hop);
-                        }
-                    }
                     return SiblingMessageOutcome {
                         delivered: true,
                         status,
@@ -5665,6 +5660,7 @@ impl ConnectionManager {
             target_title,
             hop,
             envelope,
+            observed_end_turn_seq,
         )
         .await
     }
@@ -5719,6 +5715,7 @@ impl ConnectionManager {
         target_title: Option<String>,
         hop: u8,
         envelope: String,
+        observed_end_turn_seq: u64,
     ) -> SiblingMessageOutcome {
         let (inbox, state_arc) = {
             let connections = self.connections.lock().await;
@@ -5727,8 +5724,6 @@ impl ConnectionManager {
             };
             (Arc::clone(&conn.sibling_inbox.inner), Arc::clone(&conn.state))
         };
-
-        let before_admit_end_turn_seq = state_arc.read().await.end_turn_seq;
 
         {
             let guard = inbox.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -5831,17 +5826,17 @@ impl ConnectionManager {
             }
         };
 
-        self.ensure_sibling_drainer(conn_id, &inbox, &state_arc, before_admit_end_turn_seq);
+        self.ensure_sibling_drainer(conn_id, &inbox, &state_arc, observed_end_turn_seq);
 
-        // If a clean `end_turn` finished while we awaited `admit_prompt` and
-        // the connection is still idle, drain immediately so the item cannot
-        // strand without another `TurnComplete`.
+        // If a clean `end_turn` finished between our initial state check and
+        // enqueue (including during `admit_prompt`), drain immediately so the
+        // queued item cannot strand without another `TurnComplete`.
         let should_trigger_now = {
             let s = state_arc.read().await;
             !s.turn_in_flight
                 && !matches!(s.status, ConnectionStatus::Prompting)
                 && s.rewind_hold.is_none()
-                && s.end_turn_seq != before_admit_end_turn_seq
+                && s.end_turn_seq != observed_end_turn_seq
         };
         if should_trigger_now {
             let mgr = self.clone_ref();
@@ -6012,6 +6007,7 @@ impl ConnectionManager {
                 {
                     Ok(res) => res,
                     Err(AdmissionError::Acp(AcpError::ConnectionNotFound(_))) => {
+                        prompt_admission::release_prompt_handles(&[h]);
                         return SiblingDrainDispatch::Offline;
                     }
                     Err(e) => {
@@ -6021,6 +6017,7 @@ impl ConnectionManager {
                             error = %e,
                             "[ACP] failed to resolve queued sibling prompt handle"
                         );
+                        prompt_admission::release_prompt_handles(&[h]);
                         return SiblingDrainDispatch::Failed;
                     }
                 };
@@ -6082,6 +6079,9 @@ impl ConnectionManager {
             },
             Err(AcpError::TurnInProgress) => SiblingDrainDispatch::Busy(original_handle),
             Err(AcpError::ConnectionNotFound(_)) | Err(AcpError::ProcessExited) => {
+                if let Some(h) = original_handle {
+                    prompt_admission::release_prompt_handles(&[h]);
+                }
                 SiblingDrainDispatch::Offline
             }
             Err(e) => {
@@ -6091,6 +6091,9 @@ impl ConnectionManager {
                     error = %e,
                     "[ACP] failed to dispatch queued sibling message"
                 );
+                if let Some(h) = original_handle {
+                    prompt_admission::release_prompt_handles(&[h]);
+                }
                 SiblingDrainDispatch::Failed
             }
         }
@@ -6443,6 +6446,7 @@ impl ConnectionManager {
 
         // Read again when the note is not taken (below).
         let stop_state = state.clone();
+        let sibling_hop = source.sibling_hop();
         let submitted = if native {
             Self::submit_feedback_native(
                 conn_id,
@@ -6454,6 +6458,7 @@ impl ConnectionManager {
                 expect_turns_completed,
                 admission.clone(),
                 rewrite,
+                sibling_hop,
             )
             .await
         } else if blocks.is_some() {
@@ -6489,21 +6494,19 @@ impl ConnectionManager {
             // (clears `feedback`) can't slip between the gate and the append+seq, so
             // a note is never stranded on a finished turn nor re-added to a new one.
             // An admitted note also only joins the turn it was sent at.
-            let applied = emit_with_state_gated(
-                &state,
-                &emitter,
-                AcpEvent::FeedbackSubmitted { item: item.clone() },
-                |s| {
-                    let open = s.turn_in_flight
-                        && admitted_turn.is_none_or(|t| t == s.turns_completed);
-                    if open {
-                        if let Some(admitted) = kept {
-                            prompt_admission::retain_pending_feedback(conn_id, &item_id, admitted);
-                        }
+            let applied = emit_with_state_built(&state, &emitter, |s| {
+                let open =
+                    s.turn_in_flight && admitted_turn.is_none_or(|t| t == s.turns_completed);
+                if open {
+                    if let Some(hop) = sibling_hop {
+                        s.active_turn_sibling_hop = s.active_turn_sibling_hop.max(hop);
                     }
-                    open
-                },
-            )
+                    if let Some(admitted) = kept {
+                        prompt_admission::retain_pending_feedback(conn_id, &item_id, admitted);
+                    }
+                }
+                open.then_some(AcpEvent::FeedbackSubmitted { item: item.clone() })
+            })
             .await;
             if applied {
                 Ok(item)
@@ -6581,6 +6584,8 @@ impl ConnectionManager {
         admission: Option<PromptAdmission>,
         // Its rewrite mark, when an extension rewrote it.
         rewrite: Option<crate::acp::feedback::FeedbackRewrite>,
+        // Sibling forwarding hop when this steer came from a sibling session.
+        sibling_hop: Option<u8>,
     ) -> Result<FeedbackItem, AcpError> {
         // Cheap pre-flight, NOT the authoritative check (that's the loop's
         // idle arm replying `NoActiveTurn`): skip the round-trip when no turn
@@ -6693,41 +6698,41 @@ impl ConnectionManager {
                 let created_at = chrono::Utc::now();
                 let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
                 let (published, recorded) = tokio::sync::oneshot::channel();
-                match admission {
-                    // No admission: the enqueue it always was.
-                    None => cmd_tx
-                        .send(ConnectionCommand::Steer {
-                            recorded,
-                            admitted_turns_completed,
-                            blocks: wire_blocks,
-                            expect_turns_completed,
-                            extension_frames: Vec::new(),
-                            reply: reply_tx,
-                        })
-                        .await
-                        .map_err(|_| AcpError::ProcessExited)?,
-                    // Admitted: capacity first, then the result is checked
-                    // and the command enqueued in one revocation-gate
-                    // critical section (plan §7.1) — a result whose
-                    // activation was revoked meanwhile is never sent.
-                    Some(admitted) => {
-                        let permit = cmd_tx
-                            .reserve()
-                            .await
-                            .map_err(|_| AcpError::ProcessExited)?;
-                        let extension_frames = admitted.extension_frames.clone();
-                        prompt_admission::commit_admitted(Some(&admitted), || {
-                            permit.send(ConnectionCommand::Steer {
-                                recorded,
-                                admitted_turns_completed,
-                                blocks: wire_blocks,
-                                expect_turns_completed,
-                                extension_frames,
-                                reply: reply_tx,
-                            })
-                        })
-                        .map_err(AcpError::from)?;
+                let permit = cmd_tx
+                    .reserve()
+                    .await
+                    .map_err(|_| AcpError::ProcessExited)?;
+                let extension_frames = admission
+                    .as_ref()
+                    .map(|admitted| admitted.extension_frames.clone())
+                    .unwrap_or_default();
+                let command = ConnectionCommand::Steer {
+                    recorded,
+                    admitted_turns_completed,
+                    blocks: wire_blocks,
+                    expect_turns_completed,
+                    extension_frames,
+                    reply: reply_tx,
+                };
+                if let Some(hop) = sibling_hop {
+                    let mut s = state.write().await;
+                    if steered_turn_changed(
+                        admitted_turns_completed,
+                        s.turn_in_flight,
+                        s.turns_completed,
+                    ) {
+                        return Err(AcpError::NoActiveTurn);
                     }
+                    prompt_admission::commit_admitted(admission.as_ref(), || {
+                        s.active_turn_sibling_hop = s.active_turn_sibling_hop.max(hop);
+                        permit.send(command);
+                    })
+                    .map_err(AcpError::from)?;
+                } else {
+                    prompt_admission::commit_admitted(admission.as_ref(), || {
+                        permit.send(command);
+                    })
+                    .map_err(AcpError::from)?;
                 }
                 let steer = reply_rx.await.map_err(|_| {
                     AcpError::protocol("Steer reply channel closed".to_string())
@@ -15576,5 +15581,60 @@ mod tests {
         }
         assert_eq!(mgr.active_turn_sibling_hop("conn-sib-fifo").await, 2);
         assert_eq!(mgr.sibling_queue_len("conn-sib-fifo").await, 0);
+    }
+
+    #[tokio::test]
+    async fn sibling_steer_updates_hop_atomically_before_delivery() {
+        use crate::acp::connection::SteerOutcome;
+        use codeg_protocol::acp::session_messaging::{
+            SiblingDeliveryMode, SiblingMessageStatus,
+        };
+
+        let mgr = ConnectionManager::new();
+        let mut cmd_rx = insert_live_connection(
+            &mgr,
+            "conn-sib-atomic-steer",
+            AgentType::ClaudeCode,
+            Some(PathBuf::from("/tmp/sib-atomic-steer")),
+        )
+        .await;
+        let state = mgr.get_state("conn-sib-atomic-steer").await.unwrap();
+        {
+            let mut s = state.write().await;
+            s.conversation_id = Some(93);
+            s.turn_in_flight = true;
+            s.active_turn_sibling_hop = 0;
+            s.native_steering = Some(crate::acp::feedback::NativeSteering::SessionSteering);
+        }
+
+        let deliver = mgr.deliver_sibling_message(
+            93,
+            None,
+            3,
+            "<sibling-session-message>atomic-steer</sibling-session-message>".into(),
+            SiblingDeliveryMode::Steer,
+        );
+        let responder = async {
+            let cmd = cmd_rx.recv().await.expect("steer cmd");
+            if let ConnectionCommand::Steer { reply, .. } = cmd {
+                // Before replying to the steer command, hop MUST already be 3 so a
+                // steered agent calling send_session_message immediately sees it.
+                assert_eq!(
+                    mgr.active_turn_sibling_hop("conn-sib-atomic-steer").await,
+                    3
+                );
+                let _ = reply.send(Ok(SteerOutcome::Injected));
+            } else {
+                panic!("expected Steer");
+            }
+        };
+
+        let (outcome, ()) = tokio::join!(deliver, responder);
+        assert!(outcome.delivered);
+        assert_eq!(outcome.status, SiblingMessageStatus::SteeredDelivered);
+        assert_eq!(
+            mgr.active_turn_sibling_hop("conn-sib-atomic-steer").await,
+            3
+        );
     }
 }
