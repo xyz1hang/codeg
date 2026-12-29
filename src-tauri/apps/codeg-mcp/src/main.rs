@@ -73,7 +73,19 @@ struct Args {
     disabled_agents: Option<String>,
 }
 
+const TOKEN_ENV: &str = "CODEG_MCP_TOKEN";
+
 fn parse_args() -> Result<Args, String> {
+    parse_args_from(
+        std::env::args().skip(1),
+        std::env::var(TOKEN_ENV).ok(),
+    )
+}
+
+fn parse_args_from<I>(mut iter: I, env_token: Option<String>) -> Result<Args, String>
+where
+    I: Iterator<Item = String>,
+{
     let mut parent_connection_id = None;
     let mut socket_path = None;
     let mut token = None;
@@ -82,7 +94,6 @@ fn parse_args() -> Result<Args, String> {
     let mut custom_agents = None;
     let mut disabled_agents = None;
 
-    let mut iter = std::env::args().skip(1);
     while let Some(arg) = iter.next() {
         match arg.as_str() {
             "--parent-connection-id" => {
@@ -132,18 +143,21 @@ fn parse_args() -> Result<Args, String> {
             }
             "--help" | "-h" => {
                 println!(
-                    "codeg-mcp --parent-connection-id <uuid> --socket-path <path> --token <secret> [--parent-pid <pid>] [--features delegation,feedback,ask,sessions,tasks,result] [--custom-agents custom:<id>,...] [--disabled-agents <agent>,...]"
+                    "codeg-mcp --parent-connection-id <uuid> --socket-path <path> [--token <secret> | CODEG_MCP_TOKEN=<secret>] [--parent-pid <pid>] [--features delegation,feedback,ask,sessions,tasks,result] [--custom-agents custom:<id>,...] [--disabled-agents <agent>,...]"
                 );
                 std::process::exit(0);
             }
             other => return Err(format!("unknown arg: {other}")),
         }
     }
+    let resolved_token = token
+        .or_else(|| env_token.filter(|v| !v.trim().is_empty()))
+        .ok_or_else(|| format!("missing --token or {TOKEN_ENV}"))?;
     Ok(Args {
         parent_connection_id: parent_connection_id
             .ok_or_else(|| "missing --parent-connection-id".to_string())?,
         socket_path: socket_path.ok_or_else(|| "missing --socket-path".to_string())?,
-        token: token.ok_or_else(|| "missing --token".to_string())?,
+        token: resolved_token,
         parent_pid,
         features,
         custom_agents,
@@ -314,4 +328,42 @@ async fn main() -> ExitCode {
         }
     }
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn base_args() -> Vec<String> {
+        vec![
+            "--parent-connection-id".into(),
+            "conn-1".into(),
+            "--socket-path".into(),
+            "/tmp/broker.sock".into(),
+        ]
+    }
+
+    #[test]
+    fn parse_args_reads_token_from_env_when_flag_omitted() {
+        let parsed = parse_args_from(base_args().into_iter(), Some("env-secret".into()))
+            .expect("env token should satisfy token requirement");
+        assert_eq!(parsed.token, "env-secret");
+    }
+
+    #[test]
+    fn parse_args_prefers_flag_over_env_token() {
+        let mut args = base_args();
+        args.extend(["--token".into(), "flag-secret".into()]);
+        let parsed = parse_args_from(args.into_iter(), Some("env-secret".into()))
+            .expect("flag token should parse");
+        assert_eq!(parsed.token, "flag-secret");
+    }
+
+    #[test]
+    fn parse_args_rejects_missing_or_blank_token() {
+        let err = parse_args_from(base_args().into_iter(), Some("   ".into()))
+            .err()
+            .expect("blank env token must fail");
+        assert!(err.contains("CODEG_MCP_TOKEN"));
+    }
 }

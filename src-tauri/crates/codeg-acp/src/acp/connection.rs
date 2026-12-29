@@ -10876,8 +10876,6 @@ where
         parent_connection_id.to_string(),
         "--socket-path".to_string(),
         injection.socket_path.to_string_lossy().to_string(),
-        "--token".to_string(),
-        token.clone(),
         // Self-cleanup watchdog: codeg-mcp exits when this PID is gone so
         // orphaned companions can't keep the binary file locked across an
         // installer upgrade (Windows) or hold a stale broker connection
@@ -10896,7 +10894,11 @@ where
         args.push("--disabled-agents".to_string());
         args.push(disabled_builtins.join(","));
     }
-    server = server.args(args);
+    // Pass the ephemeral broker token via environment variable rather than argv
+    // so it is not exposed in process listings (`ps`).
+    server = server.args(args).env(vec![
+        agent_client_protocol::schema::v1::EnvVariable::new("CODEG_MCP_TOKEN", token.clone()),
+    ]);
     servers.push(McpServer::Stdio(server));
     Some(CompanionInjection {
         token,
