@@ -411,6 +411,7 @@ async fn async_main(
         feedback_config,
         question_config,
         session_info_config,
+        session_messaging_config,
         chat_authoring_config,
         browser_tools_config,
         computer_tools_config,
@@ -479,6 +480,7 @@ async fn async_main(
         feedback_config: feedback_config.clone(),
         question_config: question_config.clone(),
         session_info_config: session_info_config.clone(),
+        session_messaging_config: session_messaging_config.clone(),
         chat_authoring_config: chat_authoring_config.clone(),
         browser_tools_config: browser_tools_config.clone(),
         computer_tools_config: computer_tools_config.clone(),
@@ -558,6 +560,12 @@ async fn async_main(
         &session_info_config,
     )
     .await;
+    // Same for the session-messaging enable flag.
+    codeg_lib::commands::session_messaging::apply_persisted_session_messaging_config(
+        &state.db.conn,
+        &session_messaging_config,
+    )
+    .await;
     // Same for the chat-authoring flags, so the first companion launch knows
     // whether to advertise `create_automation` / `create_work_task`.
     codeg_lib::commands::chat_authoring::apply_persisted_chat_authoring_config(
@@ -635,6 +643,19 @@ async fn async_main(
     // through the broker. Path is PID-scoped, so the listener owns it for
     // the lifetime of the process.
     {
+        // One instance for the agents' tools and `codeg-cli`: one rate limit.
+        let session_messaging = Arc::new(
+            codeg_lib::commands::session_messaging::DbSessionMessagingService::new(
+                Arc::new(codeg_lib::db::AppDatabase {
+                    conn: state.db.conn.clone(),
+                }),
+                Arc::new(state.connection_manager.clone_ref()),
+                session_messaging_config.clone(),
+            ),
+        );
+        state
+            .cli_runs
+            .set_session_messaging(session_messaging.clone());
         let listener = codeg_lib::acp::delegation::listener::DelegationListener::new(
             delegation_broker,
             delegation_tokens,
@@ -676,6 +697,7 @@ async fn async_main(
             Arc::new(codeg_lib::acp::result_tool::ConnectionManagerResultLookup {
                 manager: Arc::new(state.connection_manager.clone_ref()),
             }),
+            session_messaging,
         );
         // Bind through the service handle rather than a bare `listener.run`
         // spawn: it keeps the bind error and the accept-loop handle around, so

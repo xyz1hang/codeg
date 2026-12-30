@@ -1172,6 +1172,7 @@ pub(crate) async fn spawn_hosted_connection(
             // The driver owns its process and stops it itself; a quit too short
             // for that finds it in `driver::process::live_pids`.
             child_pid: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            sibling_inbox: Default::default(),
         },
     );
 
@@ -1484,6 +1485,9 @@ async fn offered_mcp_servers(
             tasks: s.owner_window_label == "work_task",
             result: s.cli_output_schema.is_some(),
             personal_agent: s.personal_agent,
+            delegation_child: s.delegation_child,
+            cli_run: s.cli_run.is_some()
+                || s.owner_window_label == crate::cli_run::CLI_OWNER_LABEL,
             extension_tools: None,
         };
         (s.agent_type, groups)

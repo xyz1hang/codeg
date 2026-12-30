@@ -134,6 +134,7 @@ pub struct PromptSource {
     supersedes: Vec<PromptHandle>,
     going_on: bool,
     by_client: bool,
+    sibling_hop: Option<u8>,
 }
 
 impl PromptSource {
@@ -143,6 +144,7 @@ impl PromptSource {
             supersedes: Vec::new(),
             going_on: false,
             by_client: false,
+            sibling_hop: None,
         }
     }
 
@@ -177,6 +179,18 @@ impl PromptSource {
         Self::of(Origin::Delegation)
     }
 
+    /// A sibling session push message (`send_session_message`) carrying a
+    /// host-internal hop counter while keeping wire `Origin::Delegation`.
+    pub fn sibling_session(hop: u8) -> Self {
+        Self {
+            origin: Some(Origin::Delegation),
+            supersedes: Vec::new(),
+            going_on: false,
+            by_client: false,
+            sibling_hop: Some(hop),
+        }
+    }
+
     /// A headless `codeg-cli run`.
     pub fn cli() -> Self {
         Self::of(Origin::Cli)
@@ -195,6 +209,7 @@ impl PromptSource {
             supersedes: Vec::new(),
             going_on: false,
             by_client: false,
+            sibling_hop: None,
         }
     }
 
@@ -239,6 +254,12 @@ impl PromptSource {
         self.origin.as_ref()
     }
 
+    /// Host-internal sibling forwarding hop if this prompt came from a sibling
+    /// session message.
+    pub fn sibling_hop(&self) -> Option<u8> {
+        self.sibling_hop
+    }
+
     /// The handles this send takes the place of.
     pub fn supersedes(&self) -> &[PromptHandle] {
         &self.supersedes
@@ -274,6 +295,7 @@ impl PromptSource {
             supersedes: Vec::new(),
             going_on: self.going_on,
             by_client: false,
+            sibling_hop: self.sibling_hop,
         }
     }
 }
@@ -1731,6 +1753,11 @@ pub fn release_prompt_handles(handles: &[PromptHandle]) {
         kept.remove(handle);
     }
     HANDLE_COUNT.store(kept.len(), Ordering::Relaxed);
+}
+
+#[cfg(any(test, feature = "test-utils"))]
+pub fn kept_handle_count() -> usize {
+    HANDLE_COUNT.load(Ordering::Relaxed)
 }
 
 /// Whether every activation `admission` depends on is still current — the

@@ -233,7 +233,7 @@ where
 
 /// Snake_case wire form of an [`AgentType`] (e.g. `claude_code`) — matches the
 /// `conversation.agent_type` column and the frontend's `ALL_AGENT_TYPES`.
-fn agent_type_str(at: AgentType) -> String {
+pub(crate) fn agent_type_str(at: AgentType) -> String {
     serde_json::to_value(at)
         .ok()
         .and_then(|v| v.as_str().map(String::from))

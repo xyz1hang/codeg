@@ -192,6 +192,8 @@ fn output_format(cli: &Cli) -> args::OutputFormat {
         Some(Command::Assistants(l)) | Some(Command::Status(l)) => json(l.json),
         Some(Command::Open(o)) => json(o.json),
         Some(Command::Cancel(c)) => json(c.json),
+        Some(Command::Sessions(s)) => json(s.json),
+        Some(Command::Notify(n)) => json(n.json),
         Some(Command::Extension(e)) => json(e.action.json()),
     }
 }
@@ -219,6 +221,10 @@ async fn dispatch(cli: Cli, env: connect::Env) -> i32 {
         Some(args::Command::Automations(automations)) => {
             manage::automations(&cli.global, &automations, &env).await
         }
+        Some(args::Command::Sessions(sessions)) => {
+            manage::sessions(&cli.global, &sessions, &env).await
+        }
+        Some(args::Command::Notify(notify)) => manage::notify(&cli.global, &notify, &env).await,
         Some(args::Command::Extension(ext)) => extension::dispatch(&cli.global, ext, &env).await,
     }
 }

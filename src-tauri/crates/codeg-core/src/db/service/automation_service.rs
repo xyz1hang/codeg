@@ -1123,6 +1123,11 @@ mod tests {
         attach_run_runtime(&db.conn, run.id, Some(conv_id), Some("conn-1".into()), None)
             .await
             .unwrap();
+        // While it runs, the conversation is the engine's.
+        let owned = || {
+            crate::db::service::conversation_service::engine_owned_conversation_ids(&db.conn)
+        };
+        assert!(owned().await.unwrap().contains(&conv_id));
 
         // First settle wins; a second (event vs reconcile race) is a no-op.
         assert!(settle_run(
@@ -1147,6 +1152,7 @@ mod tests {
         .unwrap());
 
         assert!(!has_active_run(&db.conn, a.id).await.unwrap());
+        assert!(owned().await.unwrap().is_empty());
         let got = get(&db.conn, a.id).await.unwrap();
         assert_eq!(got.last_run_status.as_deref(), Some("succeeded"));
         assert_eq!(got.last_run_conversation_id, Some(conv_id));

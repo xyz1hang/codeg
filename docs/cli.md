@@ -181,6 +181,8 @@ codeg-cli result      RUN [--wait DUR] [--output-format FORMAT] [-o FILE]
 codeg-cli cancel      RUN [--json]
 codeg-cli automations [list] [--json]
 codeg-cli automations run ID [--wait DUR] [--json]
+codeg-cli sessions    [--scope SCOPE] [--limit N] [--json]
+codeg-cli notify      (--session ID | --external-id ID) -m TEXT [--mode MODE] [--expect-reply] [--json]
 ```
 
 No command means `run`: `codeg-cli "review it"` and `codeg-cli run "review it"`
@@ -200,6 +202,8 @@ or with another command, they are a usage error rather than quietly dropped.
 | `result` | The result of a run: one started with `--detach`, or one whose `codeg-cli` lost its Codeg. See [Detached runs](#detached-runs) |
 | `cancel` | Cancel a run |
 | `automations` | The automations saved in Codeg; `automations run ID` runs one now. See [Automations](#automations) |
+| `sessions` | The sessions open in Codeg. See [Messages to a session](#messages-to-a-session) |
+| `notify` | Send a message to a session open in Codeg. See [Messages to a session](#messages-to-a-session) |
 
 Global options:
 
@@ -318,6 +322,44 @@ goes on. `--json` prints the run:
 Of the Codegs that share a data directory, only the first to start runs
 automations. `run` on another one fails with `automations_elsewhere`: pick the
 right one with `--runtime`. Waiting never cancels a run.
+
+## Messages to a session
+
+`codeg-cli sessions` lists the sessions a person has open in Codeg, and
+`codeg-cli notify` sends one of them a message:
+
+```bash
+codeg-cli notify --session 214 -m "The nightly build is green"
+```
+
+An idle session starts a turn with the message. In a busy one it waits for the
+turn to end; `--mode steer` hands it to the turn under way instead, where the
+agent can take it. The agent reads that the message is from `codeg-cli`, and
+that no reply is needed unless `--expect-reply` says so. The command returns
+once the message is delivered or queued: it never waits for the turn, or for
+a reply.
+
+| Option | |
+| --- | --- |
+| `sessions --scope SCOPE` | `live` (the default): those open now. `workspace`: those of the folder that is the current directory, open or not; not with `--url`. `recent`: the last used, open or not |
+| `sessions --limit N` | How many at most, 1 to 50; 20 by default |
+| `notify --session ID` | The session, by its id in Codeg |
+| `notify --external-id ID` | The session, by the id its agent gave it (`external_id` in `sessions --json`) |
+| `notify -m`, `--message TEXT` | The message: up to 4000 characters, 3500 with `--mode steer` |
+| `notify --mode queue\|steer` | What to do when a turn is under way; `queue` by default |
+
+`notify` exits 0 when the message was delivered or queued, and 1 when it was
+not: the session is not open, does not exist or does not take messages, has 8
+messages waiting, or got 6 from `codeg-cli` within a minute. `--json` prints
+the answer either way:
+
+```json
+{"delivered": true, "status": "queued", "target_session_id": 214, "target_title": "Fix the build", "hop": 1, "queue_position": 1, "detail": "Queued sibling message at position 1."}
+```
+
+`status` is `woken`, `queued`, `steered_sent`, `steered_delivered`,
+`steered_pending`, `offline` or `refused`. With session messaging switched off
+in Codeg, `sessions` lists nothing and `notify` is refused.
 
 ## Several agents at once
 
@@ -583,6 +625,7 @@ change. `next_steps` are commands or actions to try, when there are any.
 | `kiro_effort_unconfirmable` | `error_usage` | `--effort` with Kiro |
 | `open_unsupported` | `error_usage` | `--open` with a server, or with `--url`: it opens this computer's desktop app |
 | `open_takes_no_url` | `error_usage` | `open` with `--url` |
+| `workspace_scope_takes_no_url` | `error_usage` | `sessions --scope workspace` with `--url` |
 | `nested_too_deep` | `error_usage` | A run from inside a run that is itself nested |
 | `bad_data_dir` | `error_usage` | `--standalone --data-dir` with a directory that cannot be made absolute |
 | `bad_run_id` | `error_usage` | `result` or `cancel` with something that is not a run id, or fewer than 8 of its characters |
@@ -746,8 +789,8 @@ desktop app says so and quits. Only a Codeg that ships `codeg-cli` is seen
 this way: an older desktop app or `codeg-server` on the same directory is
 not, and does not see a `--standalone` server either — keep `--data-dir`
 away from a directory one of them uses. `--standalone` does not go with
-`--url`, `--detach`, `result`, `cancel` or `open`: its server is gone when the
-command is. For the same reason `automations run` waits for its run to end,
+`--url`, `--detach`, `result`, `cancel`, `open`, `sessions` or `notify`: its
+server is gone when the command is. For the same reason `automations run` waits for its run to end,
 and `agents install` for the install, so `--wait` does not go with it either.
 
 A CI job can also use a `codeg-server` that runs elsewhere, with `--url` and

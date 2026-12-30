@@ -1054,6 +1054,7 @@ fn test_delegation_injection(
         feedback: crate::acp::feedback::FeedbackRuntimeConfig::new(),
         ask: crate::acp::question::QuestionRuntimeConfig::new(),
         sessions: crate::acp::session_info::SessionInfoRuntimeConfig::new(),
+        session_messaging: crate::acp::session_messaging::SessionMessagingRuntimeConfig::new(),
         authoring: crate::acp::chat_authoring::ChatAuthoringRuntimeConfig::new(),
         browser: crate::acp::browser_tools::BrowserToolsRuntimeConfig::new(),
         computer: crate::acp::computer_tools::ComputerToolsRuntimeConfig::new(),

@@ -159,12 +159,12 @@
             "properties": {
               "question": {
                 "type": "string",
-                "description": "The full question."
+                "description": "Full question."
               },
               "header": {
                 "type": "string",
                 "maxLength": 24,
-                "description": "Short chip label (max 24 chars), e.g. 'Approach'."
+                "description": "Chip label (<=24 chars), e.g. 'Approach'."
               },
               "multiSelect": {
                 "type": "boolean"
@@ -187,7 +187,7 @@
                     },
                     "description": {
                       "type": "string",
-                      "description": "What it means, or its trade-off."
+                      "description": "Meaning or trade-off."
                     }
                   }
                 }
@@ -220,6 +220,66 @@
           "type": "integer",
           "minimum": 1,
           "description": "To page back: only turns before this one. Each result gives the number for the next page."
+        }
+      }
+    }
+  },
+  {
+    "name": "list_sessions",
+    "description": "List the user's codeg sessions with other agents: session_id, agent, title, folder, branch, whether each is live and busy, and which one is you. Use it to find whom to reach with send_session_message.",
+    "inputSchema": {
+      "type": "object",
+      "properties": {
+        "scope": {
+          "type": "string",
+          "enum": [
+            "live",
+            "workspace",
+            "recent"
+          ],
+          "description": "live (default): connected now, in any folder. workspace: your folder, live and recent. recent: latest in any folder."
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 50,
+          "description": "Default 20."
+        }
+      }
+    }
+  },
+  {
+    "name": "send_session_message",
+    "description": "Push a message into another live codeg session; an idle one wakes at once to handle it. For results or news that session needs, not chatter: never answer a message marked expect_reply=\"false\" with a bare acknowledgement. Returns whether and how it was delivered; an offline session is not woken. Any reply arrives later as a message of its own — don't poll for it.",
+    "inputSchema": {
+      "type": "object",
+      "required": [
+        "message"
+      ],
+      "properties": {
+        "session_id": {
+          "type": "integer",
+          "description": "Target: the number in `codeg://session/<number>`. Give exactly one of session_id and external_id."
+        },
+        "external_id": {
+          "type": "string",
+          "description": "Target: the agent's own session id (UUID), when that is what you have."
+        },
+        "message": {
+          "type": "string",
+          "description": "Self-contained: the receiver can't see this chat. Max 4000 characters, 3500 with mode steer."
+        },
+        "mode": {
+          "type": "string",
+          "enum": [
+            "queue",
+            "steer"
+          ],
+          "description": "If the target is busy — queue (default): runs after its current turn. steer: reaches it mid-turn; only for urgent corrections."
+        },
+        "expect_reply": {
+          "type": "boolean",
+          "description": "Default false: a one-way notice. true asks the receiver to message back."
         }
       }
     }

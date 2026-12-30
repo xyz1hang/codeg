@@ -132,6 +132,7 @@ pub mod remote_proxy;
 pub mod remote_workspace;
 pub use codeg_harness::commands::science;
 pub mod session_info;
+pub mod session_messaging;
 pub use codeg_acp::commands::sources;
 /// The desktop's SRN account (`srn_*`). Desktop-only by design: the account
 /// belongs to this app, and no Web route exposes it.

@@ -35,7 +35,8 @@ use crate::acp::delegation::transport::{
     BrokerComputerAppsRequest, BrokerComputerCaptureRequest, BrokerComputerLaunchRequest,
     BrokerComputerSnapshotRequest,
     BrokerComputerVerifyRequest, BrokerComputerWindowsRequest, BrokerCommitFeedbackRequest,
-    BrokerFeedbackRequest, BrokerListAssistantsRequest, BrokerMessage, BrokerRequest,
+    BrokerFeedbackRequest, BrokerListAssistantsRequest, BrokerListSessionsRequest, BrokerMessage,
+    BrokerRequest, BrokerSendSessionMessageRequest,
     BrokerCreateAutomationRequest, BrokerCreateWorkTaskRequest, BrokerResponse,
     BrokerResultSchemaRequest, BrokerResumeTaskRequest, BrokerSessionRequest,
     BrokerStatusRequest, BrokerSteerTaskRequest, BrokerSubmitResultRequest,
@@ -54,6 +55,10 @@ use crate::acp::scratch_dir::{is_inside_sweep_scope, SUN_PATH_CAP};
 use crate::acp::chat_authoring::{AuthoringContext, AuthoringOutcome, ChatAuthoringAccess};
 use crate::acp::result_tool::ResultToolAccess;
 use crate::acp::session_info::{SessionInfo, SessionInfoAccess};
+use crate::acp::session_messaging::{
+    SessionListResult, SessionMessagingAccess, SiblingMessageOutcome, SiblingMessageStatus,
+    DEFAULT_SESSION_LIST_LIMIT,
+};
 use crate::acp::work_task_tools::{TaskReportAck, WorkTaskToolAccess};
 use crate::models::AgentPick;
 use serde_json::Value;
@@ -188,6 +193,10 @@ pub struct DelegationListener {
     /// on the root connection of a `codeg-cli` run given `--output-schema`.
     /// Same token → parent-connection scoping as the delegation arms.
     pub results: Arc<dyn ResultToolAccess>,
+    /// Discovers and messages sibling sessions (`list_sessions` /
+    /// `send_session_message`). Withheld from callers whose agent hosts its own
+    /// tools, on top of the injection-time feature gate.
+    pub session_messaging: Arc<dyn SessionMessagingAccess>,
 }
 
 impl DelegationListener {
@@ -204,6 +213,7 @@ impl DelegationListener {
         browser: Arc<dyn BrowserToolAccess>,
         computer: Arc<dyn ComputerToolAccess>,
         results: Arc<dyn ResultToolAccess>,
+        session_messaging: Arc<dyn SessionMessagingAccess>,
     ) -> Arc<Self> {
         Arc::new(Self {
             broker,
@@ -217,6 +227,7 @@ impl DelegationListener {
             browser,
             computer,
             results,
+            session_messaging,
         })
     }
 
@@ -818,6 +829,15 @@ impl DelegationListener {
                     outcome: Value::Null,
                 }
             }
+            BrokerMessage::ListSessions(req) => {
+                // A bounded DB/registry read, like SessionInfo: no peer-close race.
+                session_messaging_response(&self.process_list_sessions(req).await)?
+            }
+            BrokerMessage::SendSessionMessage(req) => {
+                // Runs to its end: a message handed over cannot be recalled, so
+                // a caller that walked away just misses the answer.
+                session_messaging_response(&self.process_send_session_message(req).await)?
+            }
         };
         write_frame(conn, &resp).await?;
         Ok(())
@@ -1168,6 +1188,62 @@ impl DelegationListener {
         self.session_info
             .resolve(req.session_id, req.max_messages.unwrap_or(0), req.before)
             .await
+    }
+
+    /// Validate the token and list sibling sessions. An unknown token, and a
+    /// caller whose agent hosts its own tools, get an empty list.
+    async fn process_list_sessions(&self, req: BrokerListSessionsRequest) -> SessionListResult {
+        let Some(entry) = self.session_messaging_caller(&req.token).await else {
+            return SessionListResult::default();
+        };
+        self.session_messaging
+            .list_sessions(
+                Some(entry.parent_connection_id.as_str()),
+                Some(entry.working_dir.as_path()),
+                req.scope,
+                req.limit.unwrap_or(DEFAULT_SESSION_LIST_LIMIT),
+            )
+            .await
+    }
+
+    /// Validate the token and deliver a message to a sibling session, refusing
+    /// the same callers [`Self::process_list_sessions`] answers with nothing.
+    async fn process_send_session_message(
+        &self,
+        req: BrokerSendSessionMessageRequest,
+    ) -> SiblingMessageOutcome {
+        let Some(entry) = self.session_messaging_caller(&req.token).await else {
+            return SiblingMessageOutcome {
+                delivered: false,
+                status: SiblingMessageStatus::Refused,
+                target_session_id: req.session_id,
+                target_title: None,
+                hop: 0,
+                queue_position: None,
+                detail: "Session messaging is not available to this session.".into(),
+            };
+        };
+        self.session_messaging
+            .send_message(
+                Some(entry.parent_connection_id.as_str()),
+                None,
+                req.session_id,
+                req.external_id.as_deref(),
+                req.message,
+                req.mode,
+                req.expect_reply,
+            )
+            .await
+    }
+
+    /// The caller behind `token`, if it may use session messaging. Agent-hosted
+    /// callers are kept out: a sibling could read on their behalf what their own
+    /// sandbox denies them.
+    async fn session_messaging_caller(&self, token: &str) -> Option<TokenEntry> {
+        self.tokens
+            .lookup(token)
+            .await
+            .filter(|entry| !entry.agent_hosts_tools)
     }
 
     /// Validate the token and list the browser tabs an agent may know about.
@@ -1699,6 +1775,15 @@ fn session_response(info: SessionInfo) -> std::io::Result<BrokerResponse> {
     })
 }
 
+/// Serialize a session-messaging answer into a [`BrokerResponse`].
+fn session_messaging_response<T: serde::Serialize>(outcome: &T) -> std::io::Result<BrokerResponse> {
+    Ok(BrokerResponse {
+        outcome: serde_json::to_value(outcome).map_err(|e| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, format!("encode: {e}"))
+        })?,
+    })
+}
+
 /// Serialize a [`BrowserTabsOutcome`] into a [`BrokerResponse`] for the
 /// `BrowserTabs` arm — the companion renders it into the `browser_list_tabs`
 /// tool result.
@@ -2061,6 +2146,7 @@ pub fn default_socket_path(_temp_dir: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::acp::session_messaging::NoopSessionMessagingAccess;
     #[cfg(unix)]
     use crate::acp::scratch_dir::short_root;
     use crate::acp::delegation::broker::{
@@ -2461,6 +2547,7 @@ mod tests {
             Arc::new(NoBrowserTabs),
             Arc::new(NoComputerDesktop),
             Arc::new(crate::acp::result_tool::NoResultTool),
+            Arc::new(NoopSessionMessagingAccess),
         )
     }
 
@@ -2486,6 +2573,7 @@ mod tests {
             Arc::new(NoBrowserTabs),
             Arc::new(NoComputerDesktop),
             Arc::new(crate::acp::result_tool::NoResultTool),
+            Arc::new(NoopSessionMessagingAccess),
         )
     }
 
@@ -2512,6 +2600,7 @@ mod tests {
             Arc::new(NoBrowserTabs),
             Arc::new(NoComputerDesktop),
             Arc::new(crate::acp::result_tool::NoResultTool),
+            Arc::new(NoopSessionMessagingAccess),
         )
     }
 
@@ -2537,6 +2626,7 @@ mod tests {
             Arc::new(NoBrowserTabs),
             Arc::new(NoComputerDesktop),
             Arc::new(crate::acp::result_tool::NoResultTool),
+            Arc::new(NoopSessionMessagingAccess),
         )
     }
 
@@ -2564,6 +2654,7 @@ mod tests {
             Arc::new(NoBrowserTabs),
             Arc::new(NoComputerDesktop),
             Arc::new(crate::acp::result_tool::NoResultTool),
+            Arc::new(NoopSessionMessagingAccess),
         )
     }
 
@@ -2590,6 +2681,7 @@ mod tests {
             browser,
             Arc::new(NoComputerDesktop),
             Arc::new(crate::acp::result_tool::NoResultTool),
+            Arc::new(NoopSessionMessagingAccess),
         )
     }
 
@@ -3180,6 +3272,7 @@ mod tests {
             Arc::new(NoBrowserTabs),
             Arc::new(NoComputerDesktop),
             Arc::new(crate::acp::result_tool::NoResultTool),
+            Arc::new(NoopSessionMessagingAccess),
         );
         (broker, listener, task_id)
     }
@@ -4804,6 +4897,7 @@ mod tests {
             Arc::new(NoBrowserTabs),
             computer,
             Arc::new(crate::acp::result_tool::NoResultTool),
+            Arc::new(NoopSessionMessagingAccess),
         )
     }
 
@@ -5368,6 +5462,7 @@ mod tests {
             Arc::new(NoBrowserTabs),
             Arc::new(NoComputerDesktop),
             results.clone(),
+            Arc::new(NoopSessionMessagingAccess),
         );
         let ask = |token: &str| {
             BrokerMessage::ResultSchema(BrokerResultSchemaRequest {
@@ -5409,5 +5504,270 @@ mod tests {
             .unwrap()
             .iter()
             .all(|(conn, _)| conn == "parent-conn"));
+    }
+
+    type ListCall = (
+        Option<String>,
+        Option<PathBuf>,
+        crate::acp::session_messaging::SessionListScope,
+        u32,
+    );
+    type SendCall = (
+        Option<String>,
+        Option<String>,
+        Option<i32>,
+        Option<String>,
+        String,
+        crate::acp::session_messaging::SiblingDeliveryMode,
+        bool,
+    );
+
+    #[derive(Default)]
+    struct StubSessionMessaging {
+        list_calls: tokio::sync::Mutex<Vec<ListCall>>,
+        send_calls: tokio::sync::Mutex<Vec<SendCall>>,
+    }
+
+    #[async_trait]
+    impl crate::acp::session_messaging::SessionMessagingAccess for StubSessionMessaging {
+        async fn list_sessions(
+            &self,
+            caller_conn_id: Option<&str>,
+            caller_working_dir: Option<&Path>,
+            scope: crate::acp::session_messaging::SessionListScope,
+            limit: u32,
+        ) -> crate::acp::session_messaging::SessionListResult {
+            self.list_calls.lock().await.push((
+                caller_conn_id.map(str::to_string),
+                caller_working_dir.map(Path::to_path_buf),
+                scope,
+                limit,
+            ));
+            crate::acp::session_messaging::SessionListResult {
+                caller_session_id: Some(11),
+                sessions: vec![crate::acp::session_messaging::SessionSummaryItem {
+                    session_id: 22,
+                    external_id: Some("ext-22".into()),
+                    agent_type: "codex".into(),
+                    title: Some("Backend".into()),
+                    workspace_path: Some("/tmp/repo".into()),
+                    git_branch: Some("main".into()),
+                    live: true,
+                    busy: false,
+                    is_self: false,
+                    updated_at: "2026-12-29T00:00:00Z".into(),
+                }],
+            }
+        }
+
+        async fn send_message(
+            &self,
+            caller_conn_id: Option<&str>,
+            sender_label: Option<&str>,
+            session_id: Option<i32>,
+            external_id: Option<&str>,
+            message: String,
+            mode: crate::acp::session_messaging::SiblingDeliveryMode,
+            expect_reply: bool,
+        ) -> crate::acp::session_messaging::SiblingMessageOutcome {
+            self.send_calls.lock().await.push((
+                caller_conn_id.map(str::to_string),
+                sender_label.map(str::to_string),
+                session_id,
+                external_id.map(str::to_string),
+                message,
+                mode,
+                expect_reply,
+            ));
+            crate::acp::session_messaging::SiblingMessageOutcome {
+                delivered: true,
+                status: crate::acp::session_messaging::SiblingMessageStatus::Queued,
+                target_session_id: session_id.or(Some(22)),
+                target_title: Some("Backend".into()),
+                hop: 1,
+                queue_position: Some(1),
+                detail: "queued".into(),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn listener_routes_list_sessions_and_send_session_message_with_valid_token() {
+        use codeg_protocol::acp::delegation::transport::{
+            BrokerListSessionsRequest, BrokerSendSessionMessageRequest,
+        };
+        use codeg_protocol::acp::session_messaging::{
+            SessionListResult, SessionListScope, SiblingDeliveryMode, SiblingMessageOutcome,
+            SiblingMessageStatus,
+        };
+
+        let stub = Arc::new(StubSessionMessaging::default());
+        let broker = Arc::new(DelegationBroker::new(
+            Arc::new(MockSpawner::new()) as Arc<dyn ConnectionSpawner>,
+            Arc::new(AlwaysRootLookup) as Arc<dyn ConversationDepthLookup>,
+        ));
+        let tokens = Arc::new(TokenRegistry::default());
+        tokens
+            .register(
+                "tok-valid".into(),
+                TokenEntry {
+                    parent_connection_id: "parent-conn".into(),
+                    working_dir: PathBuf::from("/tmp/caller-work"),
+                    agent_hosts_tools: false,
+                },
+            )
+            .await;
+        tokens
+            .register(
+                "tok-agent-hosted".into(),
+                TokenEntry {
+                    parent_connection_id: "sandbox-conn".into(),
+                    working_dir: PathBuf::from("/tmp/sandbox"),
+                    agent_hosts_tools: true,
+                },
+            )
+            .await;
+
+        let listener = DelegationListener::new(
+            broker,
+            tokens,
+            Arc::new(StaticParentLookup(Some(11))),
+            Arc::new(StubFeedback::default()),
+            Arc::new(StubQuestion::default()),
+            Arc::new(StubSessionInfo::default()),
+            Arc::new(StubTaskTools),
+            Arc::new(StubAuthoring::default()),
+            Arc::new(NoBrowserTabs),
+            Arc::new(NoComputerDesktop),
+            Arc::new(crate::acp::result_tool::NoResultTool),
+            stub.clone(),
+        );
+
+        // 1. Invalid token -> empty list / Refused without calling SessionMessagingAccess
+        let bad_list: SessionListResult = serde_json::from_value(
+            serve(
+                listener.clone(),
+                BrokerMessage::ListSessions(BrokerListSessionsRequest {
+                    token: "nope".into(),
+                    scope: SessionListScope::Workspace,
+                    limit: Some(10),
+                }),
+            )
+            .await,
+        )
+        .expect("decode SessionListResult");
+        assert_eq!(bad_list, SessionListResult::default());
+
+        let bad_send: SiblingMessageOutcome = serde_json::from_value(
+            serve(
+                listener.clone(),
+                BrokerMessage::SendSessionMessage(BrokerSendSessionMessageRequest {
+                    token: "nope".into(),
+                    session_id: Some(42),
+                    external_id: None,
+                    message: "hi".into(),
+                    mode: SiblingDeliveryMode::Queue,
+                    expect_reply: false,
+                }),
+            )
+            .await,
+        )
+        .expect("decode SiblingMessageOutcome");
+        assert!(!bad_send.delivered);
+        assert_eq!(bad_send.status, SiblingMessageStatus::Refused);
+        assert_eq!(bad_send.target_session_id, Some(42));
+        assert!(stub.list_calls.lock().await.is_empty());
+        assert!(stub.send_calls.lock().await.is_empty());
+
+        // 2. agent_hosts_tools == true -> empty list / Refused without calling SessionMessagingAccess
+        let hosted_list: SessionListResult = serde_json::from_value(
+            serve(
+                listener.clone(),
+                BrokerMessage::ListSessions(BrokerListSessionsRequest {
+                    token: "tok-agent-hosted".into(),
+                    scope: SessionListScope::Live,
+                    limit: None,
+                }),
+            )
+            .await,
+        )
+        .expect("decode SessionListResult");
+        assert_eq!(hosted_list, SessionListResult::default());
+
+        let hosted_send: SiblingMessageOutcome = serde_json::from_value(
+            serve(
+                listener.clone(),
+                BrokerMessage::SendSessionMessage(BrokerSendSessionMessageRequest {
+                    token: "tok-agent-hosted".into(),
+                    session_id: Some(43),
+                    external_id: None,
+                    message: "hi".into(),
+                    mode: SiblingDeliveryMode::Steer,
+                    expect_reply: true,
+                }),
+            )
+            .await,
+        )
+        .expect("decode SiblingMessageOutcome");
+        assert!(!hosted_send.delivered);
+        assert_eq!(hosted_send.status, SiblingMessageStatus::Refused);
+        assert_eq!(hosted_send.target_session_id, Some(43));
+        assert!(stub.list_calls.lock().await.is_empty());
+        assert!(stub.send_calls.lock().await.is_empty());
+
+        // 3. Valid token -> forwards parent_connection_id + working_dir to stub
+        let ok_list: SessionListResult = serde_json::from_value(
+            serve(
+                listener.clone(),
+                BrokerMessage::ListSessions(BrokerListSessionsRequest {
+                    token: "tok-valid".into(),
+                    scope: SessionListScope::Workspace,
+                    limit: Some(15),
+                }),
+            )
+            .await,
+        )
+        .expect("decode SessionListResult");
+        assert_eq!(ok_list.caller_session_id, Some(11));
+        assert_eq!(ok_list.sessions.len(), 1);
+        assert_eq!(
+            *stub.list_calls.lock().await,
+            vec![(
+                Some("parent-conn".to_string()),
+                Some(PathBuf::from("/tmp/caller-work")),
+                SessionListScope::Workspace,
+                15,
+            )]
+        );
+
+        let ok_send: SiblingMessageOutcome = serde_json::from_value(
+            serve(
+                listener,
+                BrokerMessage::SendSessionMessage(BrokerSendSessionMessageRequest {
+                    token: "tok-valid".into(),
+                    session_id: None,
+                    external_id: Some("ext-22".into()),
+                    message: "ping sibling".into(),
+                    mode: SiblingDeliveryMode::Steer,
+                    expect_reply: true,
+                }),
+            )
+            .await,
+        )
+        .expect("decode SiblingMessageOutcome");
+        assert!(ok_send.delivered);
+        assert_eq!(ok_send.status, SiblingMessageStatus::Queued);
+        assert_eq!(
+            *stub.send_calls.lock().await,
+            vec![(
+                Some("parent-conn".to_string()),
+                None,
+                None,
+                Some("ext-22".to_string()),
+                "ping sibling".to_string(),
+                SiblingDeliveryMode::Steer,
+                true,
+            )]
+        );
     }
 }

@@ -459,6 +459,9 @@ pub struct AgentConnection {
     /// the tree without waiting, so the agent may still be alive and still
     /// needs the backstop.
     pub child_pid: Arc<std::sync::atomic::AtomicU32>,
+    /// Per-connection FIFO inbox for queued sibling session messages; dropping
+    /// the connection cancels its drainer and releases any held `PromptHandle`s.
+    pub sibling_inbox: crate::acp::manager::SiblingInbox,
 }
 
 impl AgentConnection {
@@ -483,6 +486,8 @@ pub struct SpawnSeed {
     pub cli_root: Option<crate::cli_run::RootSeed>,
     /// The personal agent's own connection.
     pub personal_agent: bool,
+    /// A delegation child spawned by `ConnectionManagerSpawner`.
+    pub delegation_child: bool,
     /// The extensions' part of this launch (`ext_launch`): why it is started,
     /// and what `session.open.before` decided. `Default`: none.
     pub launch: crate::acp::ext_launch::LaunchExtensions,
@@ -742,6 +747,7 @@ pub async fn spawn_agent_connection(
             last_observed_fingerprint: config_fingerprint.clone(),
             config_fingerprint,
             child_pid,
+            sibling_inbox: Default::default(),
         },
     );
 
@@ -1653,6 +1659,9 @@ async fn run_connection(
                             tasks: s.owner_window_label == "work_task",
                             result: s.cli_output_schema.is_some(),
                             personal_agent: s.personal_agent,
+                            delegation_child: s.delegation_child,
+                            cli_run: s.cli_run.is_some()
+                                || s.owner_window_label == crate::cli_run::CLI_OWNER_LABEL,
                             extension_tools: launch
                                 .offers_extension_tools()
                                 .then_some(agent_type),

@@ -66,6 +66,7 @@ pub mod science;
 pub mod sources;
 pub mod srn_account;
 pub mod session_info;
+pub mod session_messaging;
 pub mod system_settings;
 pub mod terminal;
 pub mod token_usage;

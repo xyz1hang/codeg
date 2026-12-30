@@ -255,6 +255,12 @@ pub const SESSION_INFO_SETTINGS_CHANGED_EVENT: &str = "session-info-settings://c
 /// at most once a second. Payload: `ConversationSearchStatus`.
 pub const CONVERSATION_SEARCH_STATUS_EVENT: &str = "conversation-search://status";
 
+/// Global side-channel announcing a session-messaging enable/disable
+/// (`list_sessions` / `send_session_message`), for the same reason as
+/// [`SESSION_INFO_SETTINGS_CHANGED_EVENT`]. Payload: `SessionMessagingSettings`
+/// (`{ "enabled": bool }`).
+pub const SESSION_MESSAGING_SETTINGS_CHANGED_EVENT: &str = "session-messaging-settings://changed";
+
 /// Global side-channel announcing a browser-tools enable/disable
 /// (`browser_list_tabs` / `browser_snapshot`). Same cross-window rationale as
 /// [`SESSION_INFO_SETTINGS_CHANGED_EVENT`]. Payload: `BrowserToolsSettings`

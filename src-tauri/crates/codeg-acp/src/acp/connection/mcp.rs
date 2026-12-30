@@ -241,6 +241,11 @@ pub struct DelegationInjection {
     /// is on, and the companion's `--features` lists `sessions` to expose the
     /// `get_session_info` tool. No teardown handle (the lookup is stateless).
     pub sessions: crate::acp::session_info::SessionInfoRuntimeConfig,
+    /// Hot-swappable "is sibling session messaging enabled?" flag. Read at
+    /// injection time alongside the others so `codeg-mcp` exposes
+    /// `list_sessions` and `send_session_message` when `session_messaging` is
+    /// enabled for interactive, host-tooled sessions.
+    pub session_messaging: crate::acp::session_messaging::SessionMessagingRuntimeConfig,
     /// Hot-swappable chat-authoring flags (`create_automation` /
     /// `create_work_task`). Read at injection time like the others so the
     /// companion's `--features` lists `automations` / `taskboard`. Unlike the
@@ -361,6 +366,7 @@ pub(super) struct CompanionFeatureFlags {
     pub(super) feedback: bool,
     pub(super) ask: bool,
     pub(super) sessions: bool,
+    pub(super) session_messaging: bool,
     /// Per-spawn (task-engine launches only), not a settings toggle — on its own
     /// it still injects the companion so a task session always has its reporting
     /// tools.
@@ -411,6 +417,9 @@ pub(super) fn companion_features_arg(flags: CompanionFeatureFlags) -> Option<Str
     }
     if flags.sessions {
         features.push("sessions");
+    }
+    if flags.session_messaging {
+        features.push("session_messaging");
     }
     if flags.tasks {
         features.push("tasks");
@@ -476,6 +485,10 @@ pub(super) struct LaunchGroups {
     /// delegation or board-authoring ones: it hands work out only through its
     /// own dispatch tool, which the runtime (not this connection) owns.
     pub(super) personal_agent: bool,
+    /// Spawned as a delegation child via `ConnectionManagerSpawner`.
+    pub(super) delegation_child: bool,
+    /// Part of a headless `codeg-cli` run.
+    pub(super) cli_run: bool,
     /// The agent, when extension tools may be offered: a session launch
     /// (extensions plan §7.7). Whether there are any is `ext_tools`'s answer.
     pub(super) extension_tools: Option<AgentType>,
@@ -597,6 +610,13 @@ where
         feedback: feedback_enabled && !groups.personal_agent,
         ask: injection.ask.is_enabled().await,
         sessions: injection.sessions.is_enabled().await,
+        session_messaging: injection.session_messaging.is_enabled().await
+            && host_tools.hosts_channels()
+            && !groups.personal_agent
+            && !groups.delegation_child
+            && !groups.tasks
+            && !groups.result
+            && !groups.cli_run,
         tasks: groups.tasks,
         result: groups.result,
         automations: authoring.automations_enabled && !groups.personal_agent,

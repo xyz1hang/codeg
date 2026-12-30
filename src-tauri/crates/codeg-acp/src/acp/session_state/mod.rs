@@ -952,6 +952,23 @@ pub struct SessionState {
     /// not part of the client-visible snapshot.
     pub turn_in_flight: bool,
 
+    /// Sibling forwarding hop of the currently active turn (`0` for human or
+    /// non-sibling turns). Reset to `0` on `Origin::User` / non-sibling turns
+    /// and on `TurnComplete` (when `!agent_initiated_turn`), set to `hop` on
+    /// sibling wake/drain, and bumped via `max` on sibling `Steer`.
+    /// Backend-internal; not serialized.
+    pub active_turn_sibling_hop: u8,
+
+    /// Monotonic counter incremented when a `TurnComplete` settles cleanly with
+    /// `stop_reason == "end_turn"` and `!turn_in_flight`. Used by the sibling
+    /// queue drainer to ensure `"cancelled"` or other non-`end_turn` stops
+    /// never trigger a drain. Backend-internal; not serialized.
+    pub end_turn_seq: u64,
+
+    /// Notified whenever `end_turn_seq` advances (`stop_reason == "end_turn"`
+    /// and `!turn_in_flight`), waking any per-connection sibling queue drainer.
+    pub sibling_end_turn_notify: Arc<tokio::sync::Notify>,
+
     /// The cut-off mark (`conversation.cut_off_at`) the latest prompt took off
     /// its conversation, `None` when there was none. Written with
     /// `turn_in_flight`, by every prompt. It goes back when the agent refuses
@@ -1054,6 +1071,11 @@ pub struct SessionState {
     /// spawn seed before anything can read it, never inherited by a
     /// delegation child. Never on the snapshot.
     pub personal_agent: bool,
+
+    /// True when this connection was spawned as a delegation child (via
+    /// `ConnectionManagerSpawner`). Used at MCP injection time to withhold
+    /// `session_messaging` so delegated sub-agents stay scoped to their task.
+    pub delegation_child: bool,
 
     /// The personal agent's replies, built from the events of the prompts its
     /// engine tagged (see [`crate::acp::reply_turn`]). Opened when such a
@@ -1349,6 +1371,9 @@ impl SessionState {
             pending_user_message: None,
             pending_user_message_started_at: None,
             turn_in_flight: false,
+            active_turn_sibling_hop: 0,
+            end_turn_seq: 0,
+            sibling_end_turn_notify: Arc::new(tokio::sync::Notify::new()),
             cut_off_taken: None,
             agent_initiated_turn: false,
             turns_completed: 0,
@@ -1364,6 +1389,7 @@ impl SessionState {
             cli_run: None,
             cli_output_schema: None,
             personal_agent: false,
+            delegation_child: false,
             reply_turns: Default::default(),
             turn_status_claim: None,
             pending_extension_instructions: Vec::new(),

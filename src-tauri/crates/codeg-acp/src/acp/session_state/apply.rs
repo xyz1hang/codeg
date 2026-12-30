@@ -674,12 +674,17 @@ impl SessionState {
                 // flag then belongs to a prompt admitted while it ran.
                 if !self.agent_initiated_turn {
                     self.turn_in_flight = false;
+                    self.active_turn_sibling_hop = 0;
                 }
                 self.agent_initiated_turn = false;
                 // Same edge, the identity half: anyone holding "the turn I was
                 // admitted against" can now see that it is gone, even if a new
                 // turn sets `turn_in_flight` again before they look.
                 self.turns_completed = self.turns_completed.saturating_add(1);
+                if !self.turn_in_flight && stop_reason == "end_turn" {
+                    self.end_turn_seq = self.end_turn_seq.saturating_add(1);
+                    self.sibling_end_turn_notify.notify_one();
+                }
                 // The prompt that has the row may still be waiting for its
                 // turn: a turn of the agent's own ended, or the one before is
                 // told only now.

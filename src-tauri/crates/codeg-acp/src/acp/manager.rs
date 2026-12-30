@@ -1,8 +1,7 @@
-use std::collections::BTreeMap;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 
 use codeg_history::segments::{label_of, opening_seq, segment_label};
@@ -53,20 +52,23 @@ use crate::driver::DriverError;
 use crate::drivers::codex::pool::{CodexPool, DrainReason, ServerPlan};
 use crate::drivers::codex::session::split_launch;
 use crate::models::agent::AgentType;
+use crate::acp::emit::{emit_with_state, emit_with_state_built};
 use crate::models::{ConversationSelection, CutOff};
 use crate::moves::{copy_moves_for_fork, ForkedSession};
 use crate::native_cutover::to_native;
 use crate::sources::another_agent::{self, Draft};
 use crate::sources::before::{self, Finds};
 use crate::sources::stops::{asks_to_go_on, own_text, GivesWay};
-use crate::acp::emit::{emit_with_state, emit_with_state_gated};
 use crate::acp::feedback::FeedbackSubmitOutcome;
 use crate::acp::fork_moves::CameBack;
 use crate::acp::lifecycle::tell_turn_status;
 use crate::acp::mirror::Mirror;
 use crate::acp::prompt_admission::{
-    self, AdmissionDecision, PromptAdmission, PromptAdmissionRequest, PromptExtras, PromptKind,
-    PromptSource,
+    self, AdmissionDecision, AdmissionError, PromptAdmission, PromptAdmissionRequest,
+    PromptExtras, PromptKind, PromptSource,
+};
+use crate::acp::session_messaging::{
+    SiblingDeliveryMode, SiblingMessageOutcome, SiblingMessageStatus, MAX_QUEUED_PER_CONN,
 };
 use crate::acp::types::{PromptDisplayCopy, PromptHandle, PromptReroute, PromptSendOutcome};
 use crate::web::event_bridge::EventEmitter;
@@ -258,6 +260,22 @@ impl CutOffMark {
             ),
         }
     }
+}
+
+enum SiblingWakeOutcome {
+    Sent,
+    Busy,
+    Offline,
+    Denied(crate::acp::types::PromptDenial),
+    Failed(String),
+}
+
+enum SiblingDrainDispatch {
+    Sent,
+    Busy(Option<PromptHandle>),
+    Denied { cancelled: bool },
+    Offline,
+    Failed,
 }
 
 /// What one pass of [`kill_tree_pass`] established about the target itself.
@@ -639,6 +657,79 @@ pub struct SessionGlance {
     /// The last turn's failure, in the agent's words, while the connection
     /// is still there to remember it.
     pub last_error: Option<String>,
+}
+
+/// Lightweight snapshot of a live connection for sibling session discovery
+/// ([`ConnectionManager::live_connection_snapshots`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveConnectionSnapshot {
+    pub connection_id: String,
+    pub conversation_id: Option<i32>,
+    pub busy: bool,
+}
+
+/// One queued sibling session message waiting in a connection's post-turn FIFO
+/// inbox. Dropping an unconsumed message releases its held `PromptHandle`.
+#[derive(Debug)]
+pub struct QueuedSiblingMessage {
+    pub hop: u8,
+    pub handle: Option<PromptHandle>,
+    pub envelope: String,
+    pub enqueued_at: Instant,
+}
+
+impl Drop for QueuedSiblingMessage {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            prompt_admission::release_prompt_handles(&[handle]);
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct SiblingInboxState {
+    queue: VecDeque<QueuedSiblingMessage>,
+    closed: bool,
+    drainer_spawned: bool,
+}
+
+#[derive(Debug)]
+struct SiblingInboxInner {
+    state: std::sync::Mutex<SiblingInboxState>,
+    drain_lock: tokio::sync::Mutex<()>,
+    cancel: tokio_util::sync::CancellationToken,
+}
+
+/// Per-connection FIFO inbox for sibling session messages. Owned by
+/// `AgentConnection`; dropping the connection cancels any background drainer
+/// and releases all held `PromptHandle`s.
+#[derive(Debug)]
+pub struct SiblingInbox {
+    inner: Arc<SiblingInboxInner>,
+}
+
+impl Default for SiblingInbox {
+    fn default() -> Self {
+        Self {
+            inner: Arc::new(SiblingInboxInner {
+                state: std::sync::Mutex::new(SiblingInboxState::default()),
+                drain_lock: tokio::sync::Mutex::new(()),
+                cancel: tokio_util::sync::CancellationToken::new(),
+            }),
+        }
+    }
+}
+
+impl Drop for SiblingInbox {
+    fn drop(&mut self) {
+        self.inner.cancel.cancel();
+        let drained: Vec<QueuedSiblingMessage> = {
+            let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.closed = true;
+            guard.queue.drain(..).collect()
+        };
+        drop(drained);
+    }
 }
 
 pub struct ConnectionManager {
@@ -1339,6 +1430,7 @@ impl ConnectionManager {
             config_fingerprint: String::new(),
             last_observed_fingerprint: String::new(),
             child_pid: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            sibling_inbox: Default::default(),
         };
         let mut map = self.connections.lock().await;
         map.insert(id.to_string(), conn);
@@ -1398,6 +1490,7 @@ impl ConnectionManager {
             config_fingerprint: String::new(),
             last_observed_fingerprint: String::new(),
             child_pid: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            sibling_inbox: Default::default(),
         };
         self.connections.lock().await.insert(id.to_string(), conn);
         rx
@@ -2089,6 +2182,7 @@ impl ConnectionManager {
             extras,
             None,
             None,
+            None,
         )
         .await
         .map_err(AcpError::from)
@@ -2122,6 +2216,9 @@ impl ConnectionManager {
         // The cut-off mark it took off the conversation
         // (`SessionState::cut_off_taken`).
         cut_off: Option<CutOff>,
+        // Host-internal sibling hop (`Some(hop)` for sibling wake/drain; `None`
+        // resets `active_turn_sibling_hop` to `0`).
+        sibling_hop: Option<u8>,
     ) -> Result<(), SendGateError> {
         // Reject an empty prompt BEFORE touching the concurrency gate. An empty
         // prompt produces no turn — and thus no `TurnComplete` to clear the gate
@@ -2234,6 +2331,7 @@ impl ConnectionManager {
             s.rewind_hold = None;
             s.turn_in_flight = true;
             s.cut_off_taken = cut_off;
+            s.active_turn_sibling_hop = sibling_hop.unwrap_or(0);
             // The turn this prompt starts, by which its flag is told from a
             // stale one (`SessionHost::turn_in_flight`). An ACP turn's end
             // counts itself.
@@ -2392,6 +2490,7 @@ impl ConnectionManager {
                 extras,
                 admission.as_ref(),
                 guard.cut_off(),
+                source.sibling_hop(),
             )
             .await
         };
@@ -2945,6 +3044,45 @@ impl ConnectionManager {
         &self,
         db: &AppDatabase,
         conn_id: &str,
+        blocks: Vec<PromptInputBlock>,
+        folder_id: Option<i32>,
+        conversation_id: Option<i32>,
+        delegation: Option<crate::acp::delegation::spawner::DelegationLink>,
+        client_message_id: Option<String>,
+        internal_suffix: Vec<PromptInputBlock>,
+        reply_token: Option<String>,
+        receipt: Option<crate::acp::prompt_receipt::PromptReceipt>,
+        rewind: Option<crate::acp::rewind::RewindTarget>,
+        source: PromptSource,
+        prepared: Option<prompt_admission::PreparedSend>,
+        continues_cut_off: bool,
+        there: bool,
+    ) -> Result<PromptSendOutcome, AcpError> {
+        self.send_prompt_linked_core(
+            Some(&db.conn),
+            conn_id,
+            blocks,
+            folder_id,
+            conversation_id,
+            delegation,
+            client_message_id,
+            internal_suffix,
+            reply_token,
+            receipt,
+            rewind,
+            source,
+            prepared,
+            continues_cut_off,
+            there,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_prompt_linked_core(
+        &self,
+        db: Option<&DatabaseConnection>,
+        conn_id: &str,
         mut blocks: Vec<PromptInputBlock>,
         folder_id: Option<i32>,
         conversation_id: Option<i32>,
@@ -3211,9 +3349,11 @@ impl ConnectionManager {
         // too: the conversation goes on. `prompt_guard` puts it back if the
         // prompt does not go out after all.
         if continues_cut_off || !turn_in_flight {
-            let marked = match bound_conversation_id.or(conversation_id) {
-                Some(cid) => prompt_guard.take_cut_off(&db.conn, &emitter, cid).await?,
-                None => false,
+            let marked = match (db, bound_conversation_id.or(conversation_id)) {
+                (Some(db_conn), Some(cid)) => {
+                    prompt_guard.take_cut_off(db_conn, &emitter, cid).await?
+                }
+                _ => false,
             };
             if continues_cut_off && !marked {
                 return Ok(PromptSendOutcome::AlreadyContinued);
@@ -3262,8 +3402,8 @@ impl ConnectionManager {
         // it, so a prompt is judged either entirely before the move (and the
         // move waits for it, then sees the turn and skips) or after it. Before
         // any side effect: a refusal changes no row and broadcasts nothing.
-        if let Some(cid) = bound_conversation_id.or(conversation_id) {
-            self.admit_relocated(&db.conn, cid, launch_dir.as_deref())
+        if let (Some(db_conn), Some(cid)) = (db, bound_conversation_id.or(conversation_id)) {
+            self.admit_relocated(db_conn, cid, launch_dir.as_deref())
                 .await?;
         }
 
@@ -3328,7 +3468,10 @@ impl ConnectionManager {
                 // prompt. An edit adopts only the row that already names it.
                 if !already_linked {
                     let row_id = conversation_id.unwrap_or_default();
-                    let row = conversation_service::get_by_id(&db.conn, row_id)
+                    let db_conn = db.ok_or_else(|| {
+                        AcpError::protocol("database unavailable for rewind check".to_string())
+                    })?;
+                    let row = conversation_service::get_by_id(db_conn, row_id)
                         .await
                         .map_err(|e| AcpError::protocol(e.to_string()))?;
                     let session = state_arc.read().await.external_id.clone();
@@ -3366,9 +3509,15 @@ impl ConnectionManager {
                     .clone()
                     .filter(|id| !id.trim().is_empty())
                     .unwrap_or_else(|| format!("rewind-{}", uuid::Uuid::new_v4()));
+                let db_conn = db.ok_or_else(|| {
+                    AcpError::protocol("database unavailable for rewind".to_string())
+                })?;
+                let app_db = AppDatabase {
+                    conn: db_conn.clone(),
+                };
                 let rewound = self
                     .rewind_locked(
-                        db,
+                        &app_db,
                         conn_id,
                         &state_arc,
                         bound_conversation_id.or(conversation_id),
@@ -3448,7 +3597,11 @@ impl ConnectionManager {
             // guard lives exactly until the row is written.
             let ext_title =
                 codeg_core::commands::ext_workspace::use_conversation_title(title_admission.take());
-            let db_conn = db.conn.clone();
+            let db_conn = db
+                .ok_or_else(|| {
+                    AcpError::protocol("database unavailable for conversation link".to_string())
+                })?
+                .clone();
             let task_state = state_arc.clone();
             let task_emitter = emitter.clone();
             let task_conn_id = conn_id.to_string();
@@ -3739,15 +3892,17 @@ impl ConnectionManager {
         // on the row (touches `updated_at` only).
         let conversation_id_for_status = state_arc.read().await.conversation_id;
         if let Some(cid) = conversation_id_for_status {
-            let row = Arc::clone(&state_arc.read().await.row_status_write);
-            let _writing = row.lock().await;
-            conversation_service::update_status(&db.conn, cid, ConversationStatus::InProgress)
-                .await
-                .map_err(|e| AcpError::protocol(e.to_string()))?;
-            {
-                let mut s = state_arc.write().await;
-                let turns_completed = hosted::turns_completed(&s);
-                s.take_row_status(turns_completed);
+            if let Some(db_conn) = db {
+                let row = Arc::clone(&state_arc.read().await.row_status_write);
+                let _writing = row.lock().await;
+                conversation_service::update_status(db_conn, cid, ConversationStatus::InProgress)
+                    .await
+                    .map_err(|e| AcpError::protocol(e.to_string()))?;
+                {
+                    let mut s = state_arc.write().await;
+                    let turns_completed = hosted::turns_completed(&s);
+                    s.take_row_status(turns_completed);
+                }
             }
             emit_with_state(
                 &state_arc,
@@ -3765,7 +3920,7 @@ impl ConnectionManager {
         // (`delegation.is_none()`): delegation / sub-agent prompts are not user
         // messages. Emitted after the send succeeds (below) so a prompt that
         // never reached the agent produces no "user message" notification.
-        let user_prompt_preview = if delegation.is_none() {
+        let user_prompt_preview = if delegation.is_none() && source.sibling_hop().is_none() {
             user_prompt_text_preview(&blocks)
         } else {
             None
@@ -3774,11 +3929,12 @@ impl ConnectionManager {
         // "Untitled" while the agent is still working. Native ACP titles
         // (session_info_update) replace this later via refresh_auto_title.
         // Delegation children are already seeded at row create, and Codeg's word
-        // to the agent to go on names nothing.
+        // to the agent to go on (or a sibling session push) names nothing.
         let goes_on = blocks
             .iter()
             .any(|block| matches!(block, PromptInputBlock::Text { text } if asks_to_go_on(text)));
-        let first_prompt_title = if delegation.is_none() && !goes_on {
+        let first_prompt_title =
+            if delegation.is_none() && !goes_on && source.sibling_hop().is_none() {
             delegation_child_title_seed(&blocks)
         } else {
             None
@@ -3855,9 +4011,9 @@ impl ConnectionManager {
         };
         // Last of all a client's message is put on record. The one that takes its
         // conversation to another agent is by the move.
-        let on_record = match (&client_message_id, conversation_id_for_status) {
-            (Some(id), Some(cid)) if source.is_by_client() && !there => {
-                self.put_on_record(&db.conn, conn_id, id, cid)
+        let on_record = match (db, &client_message_id, conversation_id_for_status) {
+            (Some(db_conn), Some(id), Some(cid)) if source.is_by_client() && !there => {
+                self.put_on_record(db_conn, conn_id, id, cid)
                     .await
                     .map(Some)
             }
@@ -3878,6 +4034,7 @@ impl ConnectionManager {
                         extras,
                         commit_with,
                         prompt_guard.cut_off(),
+                        source.sibling_hop(),
                     )
                     .await;
                 match on_record {
@@ -3908,12 +4065,12 @@ impl ConnectionManager {
                 // and a caller still there gets its answer only once the
                 // echo is out, ahead of anything the turn produces later. A
                 // failed write costs the "view original", never the send.
-                if rewrite_event.is_some() || rewrite_record.is_some() {
-                    let db_conn = db.conn.clone();
+                if rewrite_event.is_some() || (rewrite_record.is_some() && db.is_some()) {
+                    let db_conn = db.cloned();
                     let task_state = state_arc.clone();
                     let task_emitter = emitter.clone();
                     let publication = tokio::spawn(async move {
-                        if let Some(record) = rewrite_record {
+                        if let (Some(db_conn), Some(record)) = (db_conn, rewrite_record) {
                             if let Err(e) =
                                 prompt_admission::record_prompt_rewrite(&db_conn, &record).await
                             {
@@ -3950,20 +4107,20 @@ impl ConnectionManager {
                     )
                     .await;
                 }
-                if let (Some(cid), Some(title)) =
-                    (conversation_id_for_status, first_prompt_title)
+                if let (Some(db_conn), Some(cid), Some(title)) =
+                    (db, conversation_id_for_status, first_prompt_title)
                 {
-                    match conversation_service::seed_auto_title_if_empty(&db.conn, cid, title)
+                    match conversation_service::seed_auto_title_if_empty(db_conn, cid, title)
                         .await
                     {
                         Ok(true) => {
                             crate::commands::conversation_ops::emit_conversation_upsert(
-                                &emitter, &db.conn, cid,
+                                &emitter, db_conn, cid,
                             )
                             .await;
                             if let Some(ccm) = self.chat_channel() {
                                 ccm.spawn_sync_conversation_title_until_current(
-                                    db.conn.clone(),
+                                    db_conn.clone(),
                                     cid,
                                 );
                             }
@@ -3985,26 +4142,29 @@ impl ConnectionManager {
                 let send_err = AcpError::from(gate_err);
                 // It gets no turn of its own.
                 state_arc.write().await.row_prompt = None;
-                if let Some((cid, _held)) = self.speaks_for(&db.conn, conn_id, &state_arc).await {
-                    let status = ConversationStatus::Cancelled;
-                    // One that was stopped, or found a turn running, has not
-                    // failed.
-                    let written = if stopped || busy {
-                        conversation_service::update_status(&db.conn, cid, status.clone()).await
-                    } else {
-                        conversation_service::fail_turn(&db.conn, cid).await
-                    };
-                    match written {
-                        Ok(()) => {
-                            tell_turn_status(&db.conn, &state_arc, &emitter, cid, status).await;
-                        }
-                        Err(rollback_err) => {
-                            // Best-effort: original send error is the load-bearing
-                            // signal; rollback failure is logged but not surfaced.
-                            tracing::error!(target: "codeg_lib::acp::manager", 
-                                "[ACP][ERROR] failed to mark conversation {cid} cancelled \
-                                 after send failure (original={send_err}): {rollback_err}"
-                            );
+                if let Some(db_conn) = db {
+                    if let Some((cid, _held)) = self.speaks_for(db_conn, conn_id, &state_arc).await
+                    {
+                        let status = ConversationStatus::Cancelled;
+                        // One that was stopped, or found a turn running, has not
+                        // failed.
+                        let written = if stopped || busy {
+                            conversation_service::update_status(db_conn, cid, status.clone()).await
+                        } else {
+                            conversation_service::fail_turn(db_conn, cid).await
+                        };
+                        match written {
+                            Ok(()) => {
+                                tell_turn_status(db_conn, &state_arc, &emitter, cid, status).await;
+                            }
+                            Err(rollback_err) => {
+                                // Best-effort: original send error is the load-bearing
+                                // signal; rollback failure is logged but not surfaced.
+                                tracing::error!(target: "codeg_lib::acp::manager",
+                                    "[ACP][ERROR] failed to mark conversation {cid} cancelled \
+                                     after send failure (original={send_err}): {rollback_err}"
+                                );
+                            }
                         }
                     }
                 }
@@ -6643,6 +6803,747 @@ impl ConnectionManager {
         out
     }
 
+    /// Lightweight connection snapshots for cross-session sibling discovery.
+    pub async fn live_connection_snapshots(&self) -> Vec<LiveConnectionSnapshot> {
+        let handles: Vec<(String, Arc<tokio::sync::RwLock<crate::acp::SessionState>>)> = {
+            let connections = self.connections.lock().await;
+            connections
+                .iter()
+                .map(|(id, c)| (id.clone(), c.state.clone()))
+                .collect()
+        };
+        let mut out = Vec::with_capacity(handles.len());
+        for (connection_id, state) in handles {
+            let s = state.read().await;
+            let busy = s.turn_in_flight
+                || matches!(s.status, ConnectionStatus::Prompting)
+                || s.rewind_hold.is_some();
+            out.push(LiveConnectionSnapshot {
+                connection_id,
+                conversation_id: s.conversation_id,
+                busy,
+            });
+        }
+        out
+    }
+
+    /// Host-internal sibling forwarding hop of the active turn on `conn_id`
+    /// (`0` for human / non-sibling turns or missing connections).
+    pub async fn active_turn_sibling_hop(&self, conn_id: &str) -> u8 {
+        let Some(state) = self.get_state(conn_id).await else {
+            return 0;
+        };
+        let hop = state.read().await.active_turn_sibling_hop;
+        hop
+    }
+
+    /// Number of queued sibling messages currently buffered on `conn_id`.
+    pub async fn sibling_queue_len(&self, conn_id: &str) -> usize {
+        let inbox = {
+            let connections = self.connections.lock().await;
+            connections
+                .get(conn_id)
+                .map(|c| Arc::clone(&c.sibling_inbox.inner))
+        };
+        let Some(inbox) = inbox else {
+            return 0;
+        };
+        let len = inbox
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .queue
+            .len();
+        len
+    }
+
+    fn sibling_offline(
+        target_conversation_id: i32,
+        target_title: Option<String>,
+        hop: u8,
+    ) -> SiblingMessageOutcome {
+        SiblingMessageOutcome {
+            delivered: false,
+            status: SiblingMessageStatus::Offline,
+            target_session_id: Some(target_conversation_id),
+            target_title,
+            hop,
+            queue_position: None,
+            detail: format!("Target session {target_conversation_id} is offline."),
+        }
+    }
+
+    fn sibling_refused(
+        target_conversation_id: i32,
+        target_title: Option<String>,
+        hop: u8,
+        detail: impl Into<String>,
+    ) -> SiblingMessageOutcome {
+        SiblingMessageOutcome {
+            delivered: false,
+            status: SiblingMessageStatus::Refused,
+            target_session_id: Some(target_conversation_id),
+            target_title,
+            hop,
+            queue_position: None,
+            detail: detail.into(),
+        }
+    }
+
+    /// Deliver a sibling session message to the live connection bound to
+    /// `target_conversation_id`. Never triggers `pa_bridge::note_owner_prompt`.
+    #[codeg_macros::boxed_async]
+    pub async fn deliver_sibling_message(
+        &self,
+        target_conversation_id: i32,
+        target_title: Option<String>,
+        hop: u8,
+        envelope: String,
+        mode: SiblingDeliveryMode,
+    ) -> SiblingMessageOutcome {
+        let Some(conn_id) = self
+            .find_connection_by_conversation_id(target_conversation_id)
+            .await
+        else {
+            return Self::sibling_offline(target_conversation_id, target_title, hop);
+        };
+
+        let (is_busy, observed_end_turn_seq) = match self.get_state(&conn_id).await {
+            Some(state) => {
+                let s = state.read().await;
+                let busy = hosted::turn_in_flight(&s)
+                    || matches!(s.status, ConnectionStatus::Prompting)
+                    || s.rewind_hold.is_some();
+                (busy, s.end_turn_seq)
+            }
+            None => return Self::sibling_offline(target_conversation_id, target_title, hop),
+        };
+
+        if !is_busy {
+            match self.send_sibling_wake(&conn_id, hop, &envelope).await {
+                SiblingWakeOutcome::Sent => {
+                    return SiblingMessageOutcome {
+                        delivered: true,
+                        status: SiblingMessageStatus::Woken,
+                        target_session_id: Some(target_conversation_id),
+                        target_title,
+                        hop,
+                        queue_position: None,
+                        detail: "Woke idle target session and dispatched sibling message."
+                            .to_string(),
+                    };
+                }
+                SiblingWakeOutcome::Offline => {
+                    return Self::sibling_offline(target_conversation_id, target_title, hop);
+                }
+                SiblingWakeOutcome::Denied(denial) => {
+                    return Self::sibling_refused(
+                        target_conversation_id,
+                        target_title,
+                        hop,
+                        denial.reason,
+                    );
+                }
+                SiblingWakeOutcome::Failed(detail) => {
+                    return Self::sibling_refused(
+                        target_conversation_id,
+                        target_title,
+                        hop,
+                        detail,
+                    );
+                }
+                SiblingWakeOutcome::Busy => {
+                    // Concurrent turn started before we acquired the gate; fall
+                    // through to the busy delivery path keeping `observed_end_turn_seq`.
+                }
+            }
+        }
+
+        if mode == SiblingDeliveryMode::Steer {
+            match self
+                .submit_feedback_for_turn(
+                    &conn_id,
+                    envelope.clone(),
+                    None,
+                    None,
+                    PromptSource::sibling_session(hop),
+                )
+                .await
+            {
+                Ok(FeedbackSubmitOutcome::Submitted { item }) => {
+                    let status = match item.status {
+                        FeedbackStatus::Sent => SiblingMessageStatus::SteeredSent,
+                        FeedbackStatus::Delivered => SiblingMessageStatus::SteeredDelivered,
+                        FeedbackStatus::Pending => SiblingMessageStatus::SteeredPending,
+                        FeedbackStatus::Failed => {
+                            return Self::sibling_refused(
+                                target_conversation_id,
+                                target_title,
+                                hop,
+                                "Steer delivery failed.",
+                            );
+                        }
+                    };
+                    return SiblingMessageOutcome {
+                        delivered: true,
+                        status,
+                        target_session_id: Some(target_conversation_id),
+                        target_title,
+                        hop,
+                        queue_position: None,
+                        detail: "Steered active turn with sibling message.".to_string(),
+                    };
+                }
+                Ok(FeedbackSubmitOutcome::Denied(denial)) => {
+                    return Self::sibling_refused(
+                        target_conversation_id,
+                        target_title,
+                        hop,
+                        denial.reason,
+                    );
+                }
+                Ok(FeedbackSubmitOutcome::Rerouted(mut reroute)) => {
+                    if let Some(handle) = reroute.handle.take() {
+                        prompt_admission::release_prompt_handles(&[handle]);
+                    }
+                    // Turn ended before steer landed: retry idle wake once.
+                    return match self.send_sibling_wake(&conn_id, hop, &envelope).await {
+                        SiblingWakeOutcome::Sent => SiblingMessageOutcome {
+                            delivered: true,
+                            status: SiblingMessageStatus::Woken,
+                            target_session_id: Some(target_conversation_id),
+                            target_title,
+                            hop,
+                            queue_position: None,
+                            detail: "Woke target session after steer found no active turn."
+                                .to_string(),
+                        },
+                        SiblingWakeOutcome::Offline => {
+                            Self::sibling_offline(target_conversation_id, target_title, hop)
+                        }
+                        SiblingWakeOutcome::Denied(denial) => Self::sibling_refused(
+                            target_conversation_id,
+                            target_title,
+                            hop,
+                            denial.reason,
+                        ),
+                        SiblingWakeOutcome::Busy => Self::sibling_refused(
+                            target_conversation_id,
+                            target_title,
+                            hop,
+                            "Target session became busy while retrying idle wake.",
+                        ),
+                        SiblingWakeOutcome::Failed(detail) => Self::sibling_refused(
+                            target_conversation_id,
+                            target_title,
+                            hop,
+                            detail,
+                        ),
+                    };
+                }
+                Err(AcpError::NoActiveTurn) => {
+                    return match self.send_sibling_wake(&conn_id, hop, &envelope).await {
+                        SiblingWakeOutcome::Sent => SiblingMessageOutcome {
+                            delivered: true,
+                            status: SiblingMessageStatus::Woken,
+                            target_session_id: Some(target_conversation_id),
+                            target_title,
+                            hop,
+                            queue_position: None,
+                            detail: "Woke target session after steer found no active turn."
+                                .to_string(),
+                        },
+                        SiblingWakeOutcome::Offline => {
+                            Self::sibling_offline(target_conversation_id, target_title, hop)
+                        }
+                        SiblingWakeOutcome::Denied(denial) => Self::sibling_refused(
+                            target_conversation_id,
+                            target_title,
+                            hop,
+                            denial.reason,
+                        ),
+                        SiblingWakeOutcome::Busy => Self::sibling_refused(
+                            target_conversation_id,
+                            target_title,
+                            hop,
+                            "Target session became busy while retrying idle wake.",
+                        ),
+                        SiblingWakeOutcome::Failed(detail) => Self::sibling_refused(
+                            target_conversation_id,
+                            target_title,
+                            hop,
+                            detail,
+                        ),
+                    };
+                }
+                Err(AcpError::FeedbackDisabled) => {
+                    // Fall through to Queue path below.
+                }
+                Err(AcpError::ConnectionNotFound(_)) | Err(AcpError::ProcessExited) => {
+                    return Self::sibling_offline(target_conversation_id, target_title, hop);
+                }
+                Err(e) => {
+                    return Self::sibling_refused(
+                        target_conversation_id,
+                        target_title,
+                        hop,
+                        e.to_string(),
+                    );
+                }
+            }
+        }
+
+        self.enqueue_sibling_message(
+            &conn_id,
+            target_conversation_id,
+            target_title,
+            hop,
+            envelope,
+            observed_end_turn_seq,
+        )
+        .await
+    }
+
+    async fn send_sibling_wake(
+        &self,
+        conn_id: &str,
+        hop: u8,
+        envelope: &str,
+    ) -> SiblingWakeOutcome {
+        let blocks = vec![PromptInputBlock::Text {
+            text: envelope.to_string(),
+        }];
+        match self
+            .send_prompt_linked_core(
+                self.selection.db(),
+                conn_id,
+                blocks,
+                None,
+                None,
+                None,
+                None,
+                Vec::new(),
+                None,
+                None,
+                None,
+                PromptSource::sibling_session(hop),
+                None,
+                false,
+                false,
+            )
+            .await
+        {
+            Ok(PromptSendOutcome::Admitted { .. }) => SiblingWakeOutcome::Sent,
+            Ok(PromptSendOutcome::AlreadyContinued) => SiblingWakeOutcome::Busy,
+            Ok(PromptSendOutcome::Denied(denial)) => SiblingWakeOutcome::Denied(denial),
+            Ok(PromptSendOutcome::Rerouted(mut reroute)) => {
+                if let Some(handle) = reroute.handle.take() {
+                    prompt_admission::release_prompt_handles(&[handle]);
+                }
+                SiblingWakeOutcome::Busy
+            }
+            Err(AcpError::TurnInProgress) => SiblingWakeOutcome::Busy,
+            Err(AcpError::ConnectionNotFound(_)) | Err(AcpError::ProcessExited) => {
+                SiblingWakeOutcome::Offline
+            }
+            Err(e) => SiblingWakeOutcome::Failed(e.to_string()),
+        }
+    }
+
+    async fn enqueue_sibling_message(
+        &self,
+        conn_id: &str,
+        target_conversation_id: i32,
+        target_title: Option<String>,
+        hop: u8,
+        envelope: String,
+        observed_end_turn_seq: u64,
+    ) -> SiblingMessageOutcome {
+        let (inbox, state_arc) = {
+            let connections = self.connections.lock().await;
+            let Some(conn) = connections.get(conn_id) else {
+                return Self::sibling_offline(target_conversation_id, target_title, hop);
+            };
+            (Arc::clone(&conn.sibling_inbox.inner), Arc::clone(&conn.state))
+        };
+
+        {
+            let guard = inbox.state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.closed {
+                return Self::sibling_offline(target_conversation_id, target_title, hop);
+            }
+            if guard.queue.len() >= MAX_QUEUED_PER_CONN {
+                return Self::sibling_refused(
+                    target_conversation_id,
+                    target_title,
+                    hop,
+                    format!(
+                        "Target session sibling message queue is full (max {MAX_QUEUED_PER_CONN})."
+                    ),
+                );
+            }
+        }
+
+        let handle = if prompt_admission::admits_prompts() {
+            let blocks = vec![PromptInputBlock::Text {
+                text: envelope.clone(),
+            }];
+            let source = PromptSource::sibling_session(hop);
+            match prompt_admission::admit_prompt(
+                self,
+                PromptAdmissionRequest {
+                    conn_id,
+                    kind: PromptKind::Prompt,
+                    source: &source,
+                    blocks: &blocks,
+                    folder_id: None,
+                    conversation_id: Some(target_conversation_id),
+                },
+            )
+            .await
+            {
+                Ok(AdmissionDecision::Admit(admitted)) => prompt_admission::reroute_prompt(
+                    Some(admitted),
+                    conn_id,
+                    Some(target_conversation_id),
+                )
+                .and_then(|mut r| r.handle.take()),
+                Ok(AdmissionDecision::Deny(denial)) => {
+                    return Self::sibling_refused(
+                        target_conversation_id,
+                        target_title,
+                        hop,
+                        denial.reason,
+                    );
+                }
+                Err(AdmissionError::Acp(AcpError::ConnectionNotFound(_))) => {
+                    return Self::sibling_offline(target_conversation_id, target_title, hop);
+                }
+                Err(e) => {
+                    return Self::sibling_refused(
+                        target_conversation_id,
+                        target_title,
+                        hop,
+                        e.to_string(),
+                    );
+                }
+            }
+        } else {
+            None
+        };
+
+        let enqueue_result = {
+            let mut guard = inbox.state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.closed {
+                Err((true, handle))
+            } else if guard.queue.len() >= MAX_QUEUED_PER_CONN {
+                Err((false, handle))
+            } else {
+                guard.queue.push_back(QueuedSiblingMessage {
+                    hop,
+                    handle,
+                    envelope,
+                    enqueued_at: Instant::now(),
+                });
+                Ok(guard.queue.len())
+            }
+        };
+        let queue_position = match enqueue_result {
+            Ok(pos) => pos,
+            Err((closed, maybe_handle)) => {
+                if let Some(h) = maybe_handle {
+                    prompt_admission::release_prompt_handles(&[h]);
+                }
+                if closed {
+                    return Self::sibling_offline(target_conversation_id, target_title, hop);
+                }
+                return Self::sibling_refused(
+                    target_conversation_id,
+                    target_title,
+                    hop,
+                    format!(
+                        "Target session sibling message queue is full (max {MAX_QUEUED_PER_CONN})."
+                    ),
+                );
+            }
+        };
+
+        self.ensure_sibling_drainer(conn_id, &inbox, &state_arc, observed_end_turn_seq);
+
+        // If a clean `end_turn` finished between our initial state check and
+        // enqueue (including during `admit_prompt`), drain immediately so the
+        // queued item cannot strand without another `TurnComplete`.
+        let should_trigger_now = {
+            let s = state_arc.read().await;
+            !hosted::turn_in_flight(&s)
+                && !matches!(s.status, ConnectionStatus::Prompting)
+                && s.rewind_hold.is_none()
+                && s.end_turn_seq != observed_end_turn_seq
+        };
+        if should_trigger_now {
+            let mgr = self.clone_ref();
+            let conn_id_owned = conn_id.to_string();
+            tokio::spawn(async move {
+                mgr.drain_sibling_queue(&conn_id_owned).await;
+            });
+        }
+
+        SiblingMessageOutcome {
+            delivered: true,
+            status: SiblingMessageStatus::Queued,
+            target_session_id: Some(target_conversation_id),
+            target_title,
+            hop,
+            queue_position: Some(queue_position),
+            detail: format!("Queued sibling message at position {queue_position}."),
+        }
+    }
+
+    fn ensure_sibling_drainer(
+        &self,
+        conn_id: &str,
+        inbox: &Arc<SiblingInboxInner>,
+        state_arc: &Arc<tokio::sync::RwLock<crate::acp::session_state::SessionState>>,
+        initial_end_turn_seq: u64,
+    ) {
+        let should_spawn = {
+            let mut guard = inbox.state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.closed || guard.drainer_spawned {
+                false
+            } else {
+                guard.drainer_spawned = true;
+                true
+            }
+        };
+        if !should_spawn {
+            return;
+        }
+        let mgr = self.clone_ref();
+        let conn_id_owned = conn_id.to_string();
+        let inbox_arc = Arc::clone(inbox);
+        let state_clone = Arc::clone(state_arc);
+        tokio::spawn(async move {
+            let mut seen_end_turn_seq = initial_end_turn_seq;
+            let notify = {
+                let s = state_clone.read().await;
+                Arc::clone(&s.sibling_end_turn_notify)
+            };
+            loop {
+                let notified = notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if inbox_arc.cancel.is_cancelled() {
+                    break;
+                }
+                let current_seq = {
+                    let s = state_clone.read().await;
+                    s.end_turn_seq
+                };
+                if current_seq != seen_end_turn_seq {
+                    seen_end_turn_seq = current_seq;
+                    mgr.drain_sibling_queue(&conn_id_owned).await;
+                    continue;
+                }
+                tokio::select! {
+                    biased;
+                    _ = inbox_arc.cancel.cancelled() => break,
+                    _ = &mut notified => {}
+                }
+            }
+        });
+    }
+
+    /// Pop and dispatch at most one queued sibling message from `conn_id`'s
+    /// FIFO inbox when the connection is alive and idle.
+    pub async fn drain_sibling_queue(&self, conn_id: &str) {
+        let (inbox, state_arc) = {
+            let connections = self.connections.lock().await;
+            let Some(conn) = connections.get(conn_id) else {
+                return;
+            };
+            (Arc::clone(&conn.sibling_inbox.inner), Arc::clone(&conn.state))
+        };
+
+        let _drain_guard = inbox.drain_lock.lock().await;
+
+        loop {
+            let target_conversation_id = {
+                let s = state_arc.read().await;
+                if hosted::turn_in_flight(&s)
+                    || matches!(s.status, ConnectionStatus::Prompting)
+                    || s.rewind_hold.is_some()
+                {
+                    return;
+                }
+                s.conversation_id
+            };
+
+            let mut item = {
+                let mut guard = inbox.state.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.closed {
+                    return;
+                }
+                let Some(item) = guard.queue.pop_front() else {
+                    return;
+                };
+                item
+            };
+
+            let handle = item.handle.take();
+            match self
+                .dispatch_queued_sibling(
+                    conn_id,
+                    target_conversation_id,
+                    &item.envelope,
+                    item.hop,
+                    handle,
+                )
+                .await
+            {
+                SiblingDrainDispatch::Sent => break,
+                SiblingDrainDispatch::Busy(restored_handle) => {
+                    item.handle = restored_handle;
+                    let rejected = {
+                        let mut guard = inbox.state.lock().unwrap_or_else(|e| e.into_inner());
+                        if !guard.closed {
+                            guard.queue.push_front(item);
+                            None
+                        } else {
+                            Some(item)
+                        }
+                    };
+                    drop(rejected);
+                    break;
+                }
+                SiblingDrainDispatch::Denied { cancelled } => {
+                    drop(item);
+                    if cancelled {
+                        break;
+                    }
+                }
+                SiblingDrainDispatch::Offline | SiblingDrainDispatch::Failed => {
+                    drop(item);
+                    break;
+                }
+            }
+        }
+    }
+
+    async fn dispatch_queued_sibling(
+        &self,
+        conn_id: &str,
+        target_conversation_id: Option<i32>,
+        envelope: &str,
+        hop: u8,
+        handle: Option<PromptHandle>,
+    ) -> SiblingDrainDispatch {
+        let (blocks, source, prepared, original_handle) = match handle {
+            Some(h) => {
+                let (decision, mut reservation) = match prompt_admission::resolve_prompt_handle(
+                    self,
+                    conn_id,
+                    target_conversation_id,
+                    &h,
+                )
+                .await
+                {
+                    Ok(res) => res,
+                    Err(AdmissionError::Acp(AcpError::ConnectionNotFound(_))) => {
+                        prompt_admission::release_prompt_handles(&[h]);
+                        return SiblingDrainDispatch::Offline;
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            target: "codeg_lib::acp::manager",
+                            connection_id = %conn_id,
+                            error = %e,
+                            "[ACP] failed to resolve queued sibling prompt handle"
+                        );
+                        prompt_admission::release_prompt_handles(&[h]);
+                        return SiblingDrainDispatch::Failed;
+                    }
+                };
+                let admitted = match decision {
+                    AdmissionDecision::Admit(admitted) => admitted,
+                    AdmissionDecision::Deny(denial) => {
+                        reservation.consume();
+                        return SiblingDrainDispatch::Denied {
+                            cancelled: denial.cancelled,
+                        };
+                    }
+                };
+                let source = admitted.source.clone();
+                let visible = admitted.visible.clone();
+                (
+                    visible,
+                    source,
+                    Some(prompt_admission::PreparedSend {
+                        admission: admitted,
+                        reservation: Some(reservation),
+                    }),
+                    Some(h),
+                )
+            }
+            None => (
+                vec![PromptInputBlock::Text {
+                    text: envelope.to_string(),
+                }],
+                PromptSource::sibling_session(hop),
+                None,
+                None,
+            ),
+        };
+
+        match self
+            .send_prompt_linked_core(
+                self.selection.db(),
+                conn_id,
+                blocks,
+                None,
+                None,
+                None,
+                None,
+                Vec::new(),
+                None,
+                None,
+                None,
+                source,
+                prepared,
+                false,
+                false,
+            )
+            .await
+        {
+            Ok(PromptSendOutcome::Admitted { .. }) => SiblingDrainDispatch::Sent,
+            Ok(PromptSendOutcome::AlreadyContinued) => SiblingDrainDispatch::Busy(original_handle),
+            Ok(PromptSendOutcome::Rerouted(mut reroute)) => {
+                SiblingDrainDispatch::Busy(reroute.handle.take())
+            }
+            Ok(PromptSendOutcome::Denied(denial)) => SiblingDrainDispatch::Denied {
+                cancelled: denial.cancelled,
+            },
+            Err(AcpError::TurnInProgress) => SiblingDrainDispatch::Busy(original_handle),
+            Err(AcpError::ConnectionNotFound(_)) | Err(AcpError::ProcessExited) => {
+                if let Some(h) = original_handle {
+                    prompt_admission::release_prompt_handles(&[h]);
+                }
+                SiblingDrainDispatch::Offline
+            }
+            Err(e) => {
+                tracing::warn!(
+                    target: "codeg_lib::acp::manager",
+                    connection_id = %conn_id,
+                    error = %e,
+                    "[ACP] failed to dispatch queued sibling message"
+                );
+                if let Some(h) = original_handle {
+                    prompt_admission::release_prompt_handles(&[h]);
+                }
+                SiblingDrainDispatch::Failed
+            }
+        }
+    }
+
     /// Install the database the selection persister writes to. Called once at
     /// bootstrap (`lifecycle_subscriber_task`).
     pub fn install_selection_db(&self, db: sea_orm::DatabaseConnection) {
@@ -7198,6 +8099,7 @@ impl ConnectionManager {
 
         // Read again when the note is not taken (below).
         let stop_state = state.clone();
+        let sibling_hop = source.sibling_hop();
         let submitted = if native {
             Self::submit_feedback_native(
                 conn_id,
@@ -7209,6 +8111,7 @@ impl ConnectionManager {
                 expect_turns_completed,
                 admission.clone(),
                 rewrite,
+                sibling_hop,
             )
             .await
         } else if blocks.is_some() {
@@ -7244,21 +8147,19 @@ impl ConnectionManager {
             // (clears `feedback`) can't slip between the gate and the append+seq, so
             // a note is never stranded on a finished turn nor re-added to a new one.
             // An admitted note also only joins the turn it was sent at.
-            let applied = emit_with_state_gated(
-                &state,
-                &emitter,
-                AcpEvent::FeedbackSubmitted { item: item.clone() },
-                |s| {
-                    let open = hosted::turn_in_flight(s)
-                        && admitted_turn.is_none_or(|t| t == hosted::turns_completed(s));
-                    if open {
-                        if let Some(admitted) = kept {
-                            prompt_admission::retain_pending_feedback(conn_id, &item_id, admitted);
-                        }
+            let applied = emit_with_state_built(&state, &emitter, |s| {
+                let open = hosted::turn_in_flight(s)
+                    && admitted_turn.is_none_or(|t| t == hosted::turns_completed(s));
+                if open {
+                    if let Some(hop) = sibling_hop {
+                        s.active_turn_sibling_hop = s.active_turn_sibling_hop.max(hop);
                     }
-                    open
-                },
-            )
+                    if let Some(admitted) = kept {
+                        prompt_admission::retain_pending_feedback(conn_id, &item_id, admitted);
+                    }
+                }
+                open.then_some(AcpEvent::FeedbackSubmitted { item: item.clone() })
+            })
             .await;
             if applied {
                 Ok(item)
@@ -7336,6 +8237,8 @@ impl ConnectionManager {
         admission: Option<PromptAdmission>,
         // Its rewrite mark, when an extension rewrote it.
         rewrite: Option<crate::acp::feedback::FeedbackRewrite>,
+        // Sibling forwarding hop when this steer came from a sibling session.
+        sibling_hop: Option<u8>,
     ) -> Result<FeedbackItem, AcpError> {
         // Cheap pre-flight, NOT the authoritative check (that's the loop's
         // idle arm replying `NoActiveTurn`): skip the round-trip when no turn
@@ -7440,43 +8343,42 @@ impl ConnectionManager {
                 let note_id = uuid::Uuid::new_v4().to_string();
                 let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
                 let (published, recorded) = tokio::sync::oneshot::channel();
-                match admission {
-                    // No admission: the enqueue it always was.
-                    None => cmd_tx
-                        .send(ConnectionCommand::Steer {
-                            note_id: note_id.clone(),
-                            recorded,
-                            admitted_turns_completed,
-                            blocks: wire_blocks,
-                            expect_turns_completed,
-                            extension_frames: Vec::new(),
-                            reply: reply_tx,
-                        })
-                        .await
-                        .map_err(|_| AcpError::ProcessExited)?,
-                    // Admitted: capacity first, then the result is checked
-                    // and the command enqueued in one revocation-gate
-                    // critical section (plan §7.1) — a result whose
-                    // activation was revoked meanwhile is never sent.
-                    Some(admitted) => {
-                        let permit = cmd_tx
-                            .reserve()
-                            .await
-                            .map_err(|_| AcpError::ProcessExited)?;
-                        let extension_frames = admitted.extension_frames.clone();
-                        prompt_admission::commit_admitted(Some(&admitted), || {
-                            permit.send(ConnectionCommand::Steer {
-                                note_id: note_id.clone(),
-                                recorded,
-                                admitted_turns_completed,
-                                blocks: wire_blocks,
-                                expect_turns_completed,
-                                extension_frames,
-                                reply: reply_tx,
-                            })
-                        })
-                        .map_err(AcpError::from)?;
+                let permit = cmd_tx
+                    .reserve()
+                    .await
+                    .map_err(|_| AcpError::ProcessExited)?;
+                let extension_frames = admission
+                    .as_ref()
+                    .map(|admitted| admitted.extension_frames.clone())
+                    .unwrap_or_default();
+                let command = ConnectionCommand::Steer {
+                    note_id: note_id.clone(),
+                    recorded,
+                    admitted_turns_completed,
+                    blocks: wire_blocks,
+                    expect_turns_completed,
+                    extension_frames,
+                    reply: reply_tx,
+                };
+                if let Some(hop) = sibling_hop {
+                    let mut s = state.write().await;
+                    if steered_turn_changed(
+                        admitted_turns_completed,
+                        hosted::turn_in_flight(&s),
+                        hosted::turns_completed(&s),
+                    ) {
+                        return Err(AcpError::NoActiveTurn);
                     }
+                    prompt_admission::commit_admitted(admission.as_ref(), || {
+                        s.active_turn_sibling_hop = s.active_turn_sibling_hop.max(hop);
+                        permit.send(command);
+                    })
+                    .map_err(AcpError::from)?;
+                } else {
+                    prompt_admission::commit_admitted(admission.as_ref(), || {
+                        permit.send(command);
+                    })
+                    .map_err(AcpError::from)?;
                 }
                 let steer = reply_rx.await.map_err(|_| {
                     AcpError::protocol("Steer reply channel closed".to_string())
@@ -8790,6 +9692,7 @@ impl crate::acp::delegation::spawner::ConnectionSpawner for ConnectionManagerSpa
                 preferred_config_values,
                 crate::acp::connection::SpawnSeed {
                     unattended: true,
+                    delegation_child: true,
                     ..Default::default()
                 },
             )
@@ -9022,6 +9925,7 @@ impl crate::acp::delegation::spawner::ConnectionSpawner for ConnectionManagerSpa
                 preferred_config_values,
                 crate::acp::connection::SpawnSeed {
                     unattended: true,
+                    delegation_child: true,
                     ..Default::default()
                 },
             )
@@ -9418,6 +10322,7 @@ pub mod test_support {
             config_fingerprint: String::new(),
             last_observed_fingerprint: String::new(),
             child_pid: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            sibling_inbox: Default::default(),
         };
         mgr.connections
             .lock()
@@ -9459,6 +10364,7 @@ pub mod test_support {
             config_fingerprint: String::new(),
             last_observed_fingerprint: String::new(),
             child_pid: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            sibling_inbox: Default::default(),
         };
         let mgr = Arc::new(ConnectionManager::new());
         {
@@ -10040,6 +10946,7 @@ mod tests {
             config_fingerprint: String::new(),
             last_observed_fingerprint: String::new(),
             child_pid: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            sibling_inbox: Default::default(),
         }
     }
 
@@ -10635,6 +11542,7 @@ mod tests {
         out
     }
 
+    /// Lightweight connection snapshots for cross-session sibling discovery.
     /// A minimal non-empty prompt for tests that exercise linking / status /
     /// caller-id behavior and don't care about the prompt content. (Empty
     /// prompts are now rejected before any side effects, so these tests must
@@ -11811,6 +12719,7 @@ mod tests {
             config_fingerprint: String::new(),
             last_observed_fingerprint: String::new(),
             child_pid: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            sibling_inbox: Default::default(),
         };
         let mgr = ConnectionManager::new();
         mgr.connections
@@ -14599,6 +15508,7 @@ mod tests {
             config_fingerprint: String::new(),
             last_observed_fingerprint: String::new(),
             child_pid: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            sibling_inbox: Default::default(),
         };
         let mgr = ConnectionManager::new();
         {
@@ -16542,6 +17452,662 @@ mod tests {
         assert_eq!(
             conversation_instance_column(&db, row).await.as_deref(),
             Some("codex@work")
+        );
+    }
+
+    #[test]
+    fn sibling_prompt_source_sets_delegation_origin_and_hop() {
+        let src = PromptSource::sibling_session(2);
+        assert_eq!(src.origin(), Some(&codeg_extension::hooks::Origin::Delegation));
+        assert_eq!(src.sibling_hop(), Some(2));
+        assert!(src.is_admitted());
+        assert!(!src.is_extension());
+
+        assert_eq!(PromptSource::user().sibling_hop(), None);
+        assert_eq!(PromptSource::delegation().sibling_hop(), None);
+        assert_eq!(PromptSource::internal().sibling_hop(), None);
+    }
+
+    #[tokio::test]
+    async fn sibling_wake_on_idle_live_connection_dispatches_turn_sets_hop_and_skips_pa_owner_prompt() {
+        let mgr = ConnectionManager::new();
+        let mut cmd_rx = insert_live_connection(
+            &mgr,
+            "conn-sib-wake",
+            AgentType::ClaudeCode,
+            Some(PathBuf::from("/tmp/sib-wake")),
+        )
+        .await;
+        {
+            let state = mgr.get_state("conn-sib-wake").await.unwrap();
+            state.write().await.conversation_id = Some(42);
+        }
+
+        let outcome = mgr
+            .deliver_sibling_message(
+                42,
+                Some("Sibling Target".into()),
+                1,
+                "<sibling-session-message>ping</sibling-session-message>".into(),
+                codeg_protocol::acp::session_messaging::SiblingDeliveryMode::Queue,
+            )
+            .await;
+
+        assert!(outcome.delivered);
+        assert_eq!(
+            outcome.status,
+            codeg_protocol::acp::session_messaging::SiblingMessageStatus::Woken
+        );
+        assert_eq!(outcome.target_session_id, Some(42));
+        assert_eq!(outcome.target_title.as_deref(), Some("Sibling Target"));
+        assert_eq!(outcome.hop, 1);
+        assert_eq!(outcome.queue_position, None);
+
+        assert_eq!(mgr.active_turn_sibling_hop("conn-sib-wake").await, 1);
+        let state = mgr.get_state("conn-sib-wake").await.unwrap();
+        assert!(state.read().await.turn_in_flight);
+
+        let cmd = cmd_rx.try_recv().expect("prompt sent on cmd_rx");
+        match cmd {
+            ConnectionCommand::Prompt { blocks, .. } => {
+                assert!(matches!(
+                    blocks.as_slice(),
+                    [PromptInputBlock::Text { text }]
+                        if text == "<sibling-session-message>ping</sibling-session-message>"
+                ));
+            }
+            _ => panic!("expected ConnectionCommand::Prompt"),
+        }
+    }
+
+    #[tokio::test]
+    async fn sibling_queue_on_busy_connection_drains_on_end_turn() {
+        let mgr = ConnectionManager::new();
+        let mut cmd_rx = insert_live_connection(
+            &mgr,
+            "conn-sib-queue",
+            AgentType::ClaudeCode,
+            Some(PathBuf::from("/tmp/sib-queue")),
+        )
+        .await;
+        let state = mgr.get_state("conn-sib-queue").await.unwrap();
+        {
+            let mut s = state.write().await;
+            s.conversation_id = Some(77);
+            s.turn_in_flight = true;
+        }
+
+        let outcome = mgr
+            .deliver_sibling_message(
+                77,
+                Some("Busy Target".into()),
+                2,
+                "<sibling-session-message>queued-1</sibling-session-message>".into(),
+                codeg_protocol::acp::session_messaging::SiblingDeliveryMode::Queue,
+            )
+            .await;
+
+        assert!(outcome.delivered);
+        assert_eq!(
+            outcome.status,
+            codeg_protocol::acp::session_messaging::SiblingMessageStatus::Queued
+        );
+        assert_eq!(outcome.queue_position, Some(1));
+        assert_eq!(outcome.hop, 2);
+        assert!(cmd_rx.try_recv().is_err(), "must not dispatch while busy");
+        assert_eq!(mgr.sibling_queue_len("conn-sib-queue").await, 1);
+
+        // Completing the turn with `end_turn` drains the queued sibling message.
+        state.write().await.apply_event(&AcpEvent::TurnComplete {
+            origin: Default::default(),
+            agents_at_work: false,
+            failure: None,
+            session_id: "ext-q".into(),
+            stop_reason: "end_turn".into(),
+            agent_type: "claude_code".into(),
+        });
+
+        let cmd = tokio::time::timeout(Duration::from_secs(2), cmd_rx.recv())
+            .await
+            .expect("drain should dispatch within timeout")
+            .expect("prompt command");
+        match cmd {
+            ConnectionCommand::Prompt { blocks, .. } => {
+                assert!(matches!(
+                    blocks.as_slice(),
+                    [PromptInputBlock::Text { text }]
+                        if text == "<sibling-session-message>queued-1</sibling-session-message>"
+                ));
+            }
+            _ => panic!("expected Prompt on drain"),
+        }
+        assert_eq!(mgr.active_turn_sibling_hop("conn-sib-queue").await, 2);
+        assert_eq!(mgr.sibling_queue_len("conn-sib-queue").await, 0);
+    }
+
+    #[tokio::test]
+    async fn sibling_queue_does_not_drain_on_cancelled_and_human_prompt_preempts_queue() {
+        use crate::db::test_helpers;
+
+        let db = test_helpers::fresh_in_memory_db().await;
+        let folder_id = test_helpers::seed_folder(&db, "/tmp/sib-cancel").await;
+        let mgr = ConnectionManager::new();
+        mgr.install_selection_db(db.conn.clone());
+        let mut cmd_rx = insert_live_connection(
+            &mgr,
+            "conn-sib-cancel",
+            AgentType::ClaudeCode,
+            Some(PathBuf::from("/tmp/sib-cancel")),
+        )
+        .await;
+        let state = mgr.get_state("conn-sib-cancel").await.unwrap();
+        let conv_id = test_helpers::seed_conversation(&db, folder_id, AgentType::ClaudeCode).await;
+        {
+            let mut s = state.write().await;
+            s.conversation_id = Some(conv_id);
+            s.folder_id = Some(folder_id);
+            s.turn_in_flight = true;
+            s.active_turn_sibling_hop = 2;
+        }
+
+        let queued = mgr
+            .deliver_sibling_message(
+                conv_id,
+                None,
+                3,
+                "<sibling-session-message>wait</sibling-session-message>".into(),
+                codeg_protocol::acp::session_messaging::SiblingDeliveryMode::Queue,
+            )
+            .await;
+        assert_eq!(
+            queued.status,
+            codeg_protocol::acp::session_messaging::SiblingMessageStatus::Queued
+        );
+        assert_eq!(mgr.sibling_queue_len("conn-sib-cancel").await, 1);
+
+        // `cancelled` MUST NOT drain the sibling queue.
+        state.write().await.apply_event(&AcpEvent::TurnComplete {
+            origin: Default::default(),
+            agents_at_work: false,
+            failure: None,
+            session_id: "ext-c".into(),
+            stop_reason: "cancelled".into(),
+            agent_type: "claude_code".into(),
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            cmd_rx.try_recv().is_err(),
+            "cancelled turn must leave sibling queue paused"
+        );
+        assert_eq!(mgr.sibling_queue_len("conn-sib-cancel").await, 1);
+
+        // A human prompt takes `turn_in_flight = true` and resets hop to 0.
+        let human_outcome = mgr
+            .send_prompt_linked_with_message_id(
+                &db,
+                "conn-sib-cancel",
+                vec![PromptInputBlock::Text {
+                    text: "human takes over".into(),
+                }],
+                Some(folder_id),
+                Some(conv_id),
+                None,
+                Some("human-1".into()),
+                PromptSource::user(),
+            )
+            .await
+            .expect("human prompt admitted");
+        assert!(matches!(human_outcome, PromptSendOutcome::Admitted { .. }));
+        assert_eq!(mgr.active_turn_sibling_hop("conn-sib-cancel").await, 0);
+        let _human_cmd = cmd_rx.try_recv().expect("human prompt sent");
+
+        // Concurrent `drain_sibling_queue` while human turn is in flight keeps item at front.
+        mgr.drain_sibling_queue("conn-sib-cancel").await;
+        assert_eq!(mgr.sibling_queue_len("conn-sib-cancel").await, 1);
+        assert!(cmd_rx.try_recv().is_err());
+
+        // Subsequent `end_turn` drains the queued sibling message and sets hop = 3.
+        state.write().await.apply_event(&AcpEvent::TurnComplete {
+            origin: Default::default(),
+            agents_at_work: false,
+            failure: None,
+            session_id: "ext-c".into(),
+            stop_reason: "end_turn".into(),
+            agent_type: "claude_code".into(),
+        });
+
+        let sib_cmd = tokio::time::timeout(Duration::from_secs(2), cmd_rx.recv())
+            .await
+            .expect("sibling drains after human end_turn")
+            .expect("prompt command");
+        match sib_cmd {
+            ConnectionCommand::Prompt { blocks, .. } => {
+                assert!(matches!(
+                    blocks.as_slice(),
+                    [PromptInputBlock::Text { text }]
+                        if text == "<sibling-session-message>wait</sibling-session-message>"
+                ));
+            }
+            _ => panic!("expected Prompt"),
+        }
+        assert_eq!(mgr.active_turn_sibling_hop("conn-sib-cancel").await, 3);
+        assert_eq!(mgr.sibling_queue_len("conn-sib-cancel").await, 0);
+    }
+
+    #[tokio::test]
+    async fn sibling_steer_uses_feedback_bumps_hop_and_falls_back_to_queue_when_feedback_disabled() {
+        use crate::acp::connection::SteerOutcome;
+        use codeg_protocol::acp::session_messaging::{
+            SiblingDeliveryMode, SiblingMessageStatus,
+        };
+
+        let mgr = ConnectionManager::new();
+        let mut cmd_rx = insert_live_connection(
+            &mgr,
+            "conn-sib-steer",
+            AgentType::ClaudeCode,
+            Some(PathBuf::from("/tmp/sib-steer")),
+        )
+        .await;
+        let state = mgr.get_state("conn-sib-steer").await.unwrap();
+        {
+            let mut s = state.write().await;
+            s.conversation_id = Some(88);
+            s.turn_in_flight = true;
+            s.active_turn_sibling_hop = 1;
+            s.native_steering = Some(crate::acp::feedback::NativeSteering::SessionSteering);
+        }
+
+        // Answer native steer with Submitted (then Injected on second steer).
+        let responder = tokio::spawn(async move {
+            let mut count = 0;
+            while let Some(cmd) = cmd_rx.recv().await {
+                if let ConnectionCommand::Steer { reply, .. } = cmd {
+                    count += 1;
+                    let res = if count == 1 {
+                        SteerOutcome::Submitted
+                    } else {
+                        SteerOutcome::Injected
+                    };
+                    let _ = reply.send(Ok(res));
+                    if count == 2 {
+                        break;
+                    }
+                }
+            }
+        });
+
+        let out1 = mgr
+            .deliver_sibling_message(
+                88,
+                None,
+                2,
+                "<sibling-session-message>steer-1</sibling-session-message>".into(),
+                SiblingDeliveryMode::Steer,
+            )
+            .await;
+        assert!(out1.delivered);
+        assert_eq!(out1.status, SiblingMessageStatus::SteeredSent);
+        assert_eq!(mgr.active_turn_sibling_hop("conn-sib-steer").await, 2);
+
+        // Steer with lower hop (1) keeps max(2, 1) = 2.
+        let out2 = mgr
+            .deliver_sibling_message(
+                88,
+                None,
+                1,
+                "<sibling-session-message>steer-2</sibling-session-message>".into(),
+                SiblingDeliveryMode::Steer,
+            )
+            .await;
+        assert!(out2.delivered);
+        assert_eq!(out2.status, SiblingMessageStatus::SteeredDelivered);
+        assert_eq!(mgr.active_turn_sibling_hop("conn-sib-steer").await, 2);
+        let _ = responder.await;
+
+        // Pull-mode feedback -> SteeredPending and hop bumped to 3.
+        let _rx_pull = insert_live_connection(
+            &mgr,
+            "conn-sib-pull",
+            AgentType::Codex,
+            Some(PathBuf::from("/tmp/sib-pull")),
+        )
+        .await;
+        {
+            let pull_state = mgr.get_state("conn-sib-pull").await.unwrap();
+            let mut s = pull_state.write().await;
+            s.conversation_id = Some(89);
+            s.turn_in_flight = true;
+            s.feedback_tool_available = true;
+        }
+        let out_pull = mgr
+            .deliver_sibling_message(
+                89,
+                None,
+                3,
+                "<sibling-session-message>steer-pull</sibling-session-message>".into(),
+                SiblingDeliveryMode::Steer,
+            )
+            .await;
+        assert!(out_pull.delivered);
+        assert_eq!(out_pull.status, SiblingMessageStatus::SteeredPending);
+        assert_eq!(mgr.active_turn_sibling_hop("conn-sib-pull").await, 3);
+
+        // FeedbackDisabled -> falls back to Queue path and reports Queued.
+        let _rx_disabled = insert_live_connection(
+            &mgr,
+            "conn-sib-disabled",
+            AgentType::ClaudeCode,
+            Some(PathBuf::from("/tmp/sib-disabled")),
+        )
+        .await;
+        {
+            let dis_state = mgr.get_state("conn-sib-disabled").await.unwrap();
+            let mut s = dis_state.write().await;
+            s.conversation_id = Some(90);
+            s.turn_in_flight = true;
+            s.native_steering = None;
+            s.feedback_tool_available = false;
+        }
+        let out_fallback = mgr
+            .deliver_sibling_message(
+                90,
+                None,
+                1,
+                "<sibling-session-message>fallback-q</sibling-session-message>".into(),
+                SiblingDeliveryMode::Steer,
+            )
+            .await;
+        assert!(out_fallback.delivered);
+        assert_eq!(out_fallback.status, SiblingMessageStatus::Queued);
+        assert_eq!(out_fallback.queue_position, Some(1));
+        assert_eq!(mgr.sibling_queue_len("conn-sib-disabled").await, 1);
+    }
+
+    #[tokio::test]
+    async fn sibling_queue_rejects_9th_message_when_full() {
+        use codeg_protocol::acp::session_messaging::{
+            SiblingDeliveryMode, SiblingMessageStatus,
+        };
+
+        let mgr = ConnectionManager::new();
+        let _cmd_rx = insert_live_connection(
+            &mgr,
+            "conn-sib-full",
+            AgentType::ClaudeCode,
+            Some(PathBuf::from("/tmp/sib-full")),
+        )
+        .await;
+        {
+            let state = mgr.get_state("conn-sib-full").await.unwrap();
+            let mut s = state.write().await;
+            s.conversation_id = Some(99);
+            s.turn_in_flight = true;
+        }
+
+        for i in 1..=crate::acp::session_messaging::MAX_QUEUED_PER_CONN {
+            let outcome = mgr
+                .deliver_sibling_message(
+                    99,
+                    None,
+                    1,
+                    format!("<sibling-session-message>msg-{i}</sibling-session-message>"),
+                    SiblingDeliveryMode::Queue,
+                )
+                .await;
+            assert!(outcome.delivered, "msg {i} should queue");
+            assert_eq!(outcome.status, SiblingMessageStatus::Queued);
+            assert_eq!(outcome.queue_position, Some(i));
+        }
+
+        let ninth = mgr
+            .deliver_sibling_message(
+                99,
+                None,
+                1,
+                "<sibling-session-message>msg-9</sibling-session-message>".into(),
+                SiblingDeliveryMode::Queue,
+            )
+            .await;
+        assert!(!ninth.delivered);
+        assert_eq!(ninth.status, SiblingMessageStatus::Refused);
+        assert_eq!(ninth.queue_position, None);
+        assert_eq!(
+            mgr.sibling_queue_len("conn-sib-full").await,
+            crate::acp::session_messaging::MAX_QUEUED_PER_CONN
+        );
+    }
+
+    #[tokio::test]
+    async fn sibling_offline_and_live_connection_snapshots() {
+        use codeg_protocol::acp::session_messaging::{
+            SiblingDeliveryMode, SiblingMessageStatus,
+        };
+
+        let mgr = ConnectionManager::new();
+        let offline = mgr
+            .deliver_sibling_message(
+                999,
+                Some("Gone".into()),
+                1,
+                "hi".into(),
+                SiblingDeliveryMode::Queue,
+            )
+            .await;
+        assert!(!offline.delivered);
+        assert_eq!(offline.status, SiblingMessageStatus::Offline);
+        assert_eq!(offline.target_session_id, Some(999));
+
+        let _rx1 = insert_live_connection(&mgr, "c-snap-1", AgentType::ClaudeCode, None).await;
+        let _rx2 = insert_live_connection(&mgr, "c-snap-2", AgentType::Codex, None).await;
+        {
+            let s1 = mgr.get_state("c-snap-1").await.unwrap();
+            let mut g1 = s1.write().await;
+            g1.conversation_id = Some(10);
+            g1.turn_in_flight = true;
+
+            let s2 = mgr.get_state("c-snap-2").await.unwrap();
+            let mut g2 = s2.write().await;
+            g2.conversation_id = Some(20);
+        }
+
+        let snaps = mgr.live_connection_snapshots().await;
+        assert_eq!(snaps.len(), 2);
+        let one = snaps.iter().find(|s| s.connection_id == "c-snap-1").unwrap();
+        assert_eq!(one.conversation_id, Some(10));
+        assert!(one.busy);
+        let two = snaps.iter().find(|s| s.connection_id == "c-snap-2").unwrap();
+        assert_eq!(two.conversation_id, Some(20));
+        assert!(!two.busy);
+    }
+
+    #[tokio::test]
+    async fn sibling_steer_no_active_turn_retries_idle_wake_once() {
+        use crate::acp::connection::SteerOutcome;
+        use codeg_protocol::acp::session_messaging::{
+            SiblingDeliveryMode, SiblingMessageStatus,
+        };
+
+        let mgr = ConnectionManager::new();
+        let mut cmd_rx = insert_live_connection(
+            &mgr,
+            "conn-sib-retry",
+            AgentType::ClaudeCode,
+            Some(PathBuf::from("/tmp/sib-retry")),
+        )
+        .await;
+        let state = mgr.get_state("conn-sib-retry").await.unwrap();
+        {
+            let mut s = state.write().await;
+            s.conversation_id = Some(91);
+            s.turn_in_flight = true;
+            s.native_steering = Some(crate::acp::feedback::NativeSteering::SessionSteering);
+        }
+
+        let state_for_task = Arc::clone(&state);
+        let deliver = mgr.deliver_sibling_message(
+            91,
+            None,
+            2,
+            "<sibling-session-message>retry-wake</sibling-session-message>".into(),
+            SiblingDeliveryMode::Steer,
+        );
+        let responder = async move {
+            let cmd = cmd_rx.recv().await.expect("steer cmd");
+            if let ConnectionCommand::Steer { reply, .. } = cmd {
+                state_for_task.write().await.turn_in_flight = false;
+                let _ = reply.send(Ok(SteerOutcome::PromptRequired));
+            } else {
+                panic!("expected Steer");
+            }
+            let wake_cmd = cmd_rx.recv().await.expect("idle wake prompt");
+            match wake_cmd {
+                ConnectionCommand::Prompt { blocks, .. } => {
+                    assert!(matches!(
+                        blocks.as_slice(),
+                        [PromptInputBlock::Text { text }]
+                            if text == "<sibling-session-message>retry-wake</sibling-session-message>"
+                    ));
+                }
+                _ => panic!("expected Prompt"),
+            }
+        };
+
+        let (outcome, ()) = tokio::join!(deliver, responder);
+        assert!(outcome.delivered);
+        assert_eq!(outcome.status, SiblingMessageStatus::Woken);
+        assert_eq!(mgr.active_turn_sibling_hop("conn-sib-retry").await, 2);
+    }
+
+    #[tokio::test]
+    async fn sibling_fifo_order_drains_one_per_end_turn() {
+        use codeg_protocol::acp::session_messaging::{
+            SiblingDeliveryMode, SiblingMessageStatus,
+        };
+
+        let mgr = ConnectionManager::new();
+        let mut cmd_rx = insert_live_connection(
+            &mgr,
+            "conn-sib-fifo",
+            AgentType::ClaudeCode,
+            Some(PathBuf::from("/tmp/sib-fifo")),
+        )
+        .await;
+        let state = mgr.get_state("conn-sib-fifo").await.unwrap();
+        {
+            let mut s = state.write().await;
+            s.conversation_id = Some(92);
+            s.turn_in_flight = true;
+        }
+
+        let o1 = mgr
+            .deliver_sibling_message(92, None, 1, "first".into(), SiblingDeliveryMode::Queue)
+            .await;
+        let o2 = mgr
+            .deliver_sibling_message(92, None, 2, "second".into(), SiblingDeliveryMode::Queue)
+            .await;
+        assert_eq!(o1.status, SiblingMessageStatus::Queued);
+        assert_eq!(o1.queue_position, Some(1));
+        assert_eq!(o2.status, SiblingMessageStatus::Queued);
+        assert_eq!(o2.queue_position, Some(2));
+
+        // First end_turn drains ONLY "first".
+        state.write().await.apply_event(&AcpEvent::TurnComplete {
+            origin: Default::default(),
+            agents_at_work: false,
+            failure: None,
+            session_id: "ext-fifo".into(),
+            stop_reason: "end_turn".into(),
+            agent_type: "claude_code".into(),
+        });
+        let p1 = tokio::time::timeout(Duration::from_secs(2), cmd_rx.recv())
+            .await
+            .expect("first drains")
+            .expect("cmd 1");
+        match p1 {
+            ConnectionCommand::Prompt { blocks, .. } => {
+                assert!(matches!(blocks.as_slice(), [PromptInputBlock::Text { text }] if text == "first"));
+            }
+            _ => panic!("expected Prompt 1"),
+        }
+        assert_eq!(mgr.active_turn_sibling_hop("conn-sib-fifo").await, 1);
+        assert_eq!(mgr.sibling_queue_len("conn-sib-fifo").await, 1);
+
+        // Second end_turn drains "second".
+        state.write().await.apply_event(&AcpEvent::TurnComplete {
+            origin: Default::default(),
+            agents_at_work: false,
+            failure: None,
+            session_id: "ext-fifo".into(),
+            stop_reason: "end_turn".into(),
+            agent_type: "claude_code".into(),
+        });
+        let p2 = tokio::time::timeout(Duration::from_secs(2), cmd_rx.recv())
+            .await
+            .expect("second drains")
+            .expect("cmd 2");
+        match p2 {
+            ConnectionCommand::Prompt { blocks, .. } => {
+                assert!(matches!(blocks.as_slice(), [PromptInputBlock::Text { text }] if text == "second"));
+            }
+            _ => panic!("expected Prompt 2"),
+        }
+        assert_eq!(mgr.active_turn_sibling_hop("conn-sib-fifo").await, 2);
+        assert_eq!(mgr.sibling_queue_len("conn-sib-fifo").await, 0);
+    }
+
+    #[tokio::test]
+    async fn sibling_steer_updates_hop_atomically_before_delivery() {
+        use crate::acp::connection::SteerOutcome;
+        use codeg_protocol::acp::session_messaging::{
+            SiblingDeliveryMode, SiblingMessageStatus,
+        };
+
+        let mgr = ConnectionManager::new();
+        let mut cmd_rx = insert_live_connection(
+            &mgr,
+            "conn-sib-atomic-steer",
+            AgentType::ClaudeCode,
+            Some(PathBuf::from("/tmp/sib-atomic-steer")),
+        )
+        .await;
+        let state = mgr.get_state("conn-sib-atomic-steer").await.unwrap();
+        {
+            let mut s = state.write().await;
+            s.conversation_id = Some(93);
+            s.turn_in_flight = true;
+            s.active_turn_sibling_hop = 0;
+            s.native_steering = Some(crate::acp::feedback::NativeSteering::SessionSteering);
+        }
+
+        let deliver = mgr.deliver_sibling_message(
+            93,
+            None,
+            3,
+            "<sibling-session-message>atomic-steer</sibling-session-message>".into(),
+            SiblingDeliveryMode::Steer,
+        );
+        let responder = async {
+            let cmd = cmd_rx.recv().await.expect("steer cmd");
+            if let ConnectionCommand::Steer { reply, .. } = cmd {
+                // Before replying to the steer command, hop MUST already be 3 so a
+                // steered agent calling send_session_message immediately sees it.
+                assert_eq!(
+                    mgr.active_turn_sibling_hop("conn-sib-atomic-steer").await,
+                    3
+                );
+                let _ = reply.send(Ok(SteerOutcome::Injected));
+            } else {
+                panic!("expected Steer");
+            }
+        };
+
+        let (outcome, ()) = tokio::join!(deliver, responder);
+        assert!(outcome.delivered);
+        assert_eq!(outcome.status, SiblingMessageStatus::SteeredDelivered);
+        assert_eq!(
+            mgr.active_turn_sibling_hop("conn-sib-atomic-steer").await,
+            3
         );
     }
 }
