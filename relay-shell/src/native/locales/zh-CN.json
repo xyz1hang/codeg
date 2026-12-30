@@ -7,6 +7,7 @@
   "list.empty.step2": "扫描它显示的二维码，或填入地址和访问令牌。",
   "list.plaintext": "未加密",
   "list.version": "Codeg {version}",
+  "list.privacy": "隐私政策",
   "list.more": "{name} 的更多操作",
   "list.rename": "重命名",
   "list.remove": "移除",
@@ -168,5 +169,5 @@
   "error.srnHostNotFound.title": "{name} 不在你的 SpaceRing 账号里",
   "error.srnHostNotFound.body": "它可能已退出 SpaceRing。请刷新列表，或在电脑上 Codeg 的中继设置里重新登录。",
   "opening.connecting": "正在连接 {name}…",
-  "opening.list": "电脑列表"
+  "opening.downloading": "正在下载界面…"
 }

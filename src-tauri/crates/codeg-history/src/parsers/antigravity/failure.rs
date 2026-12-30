@@ -8,8 +8,9 @@
 //! harness has already stored the same failure as an `error_message` step
 //! with `should_show_user` set, carrying the executor's raw error string
 //! (`short_error`: "agent executor error: Error 403, Message: …, Status: …,
-//! Details: [map[…]]: …"). Its `user_error_message` is only the generic
-//! "Agent execution terminated due to error.".
+//! Details: [map[…]]: …"). Its `user_error_message` is the generic "Agent
+//! execution terminated due to error.", or agy's own sentence for the errors
+//! it knows (many more of them since 1.6.3).
 //!
 //! [`turn_failure_text`] turns that raw string into the words the server sent,
 //! by the server's own rules (1.5.2 `server.py` `prompt`): the browser-MCP
@@ -36,6 +37,14 @@ pub fn turn_failure_text(raw: &str) -> String {
         .unwrap_or_else(|| format_execution_error(raw))
 }
 
+/// Whether [`turn_failure_text`] tells the user something agy's own sentence
+/// for `raw` leaves out. Since 1.6.3 agy words an exhausted quota "You have
+/// exhausted your quota on this model." and an account to verify "Verification
+/// Required", without the reset time and the link the raw error carries.
+pub(super) fn says_more_than_agy(raw: &str) -> bool {
+    quota_exhausted_message(raw).is_some() || action_link(raw).is_some()
+}
+
 /// The AIR failure category (`access|limit|request|service|unknown`) the raw
 /// executor error falls in, read off its Google API status.
 pub fn failure_category(raw: &str) -> &'static str {
@@ -52,6 +61,19 @@ pub fn failure_category(raw: &str) -> &'static str {
         "UNAVAILABLE" | "INTERNAL" | "DEADLINE_EXCEEDED" => "service",
         _ => "unknown",
     }
+}
+
+/// The Google API status the raw executor error states (`PERMISSION_DENIED`).
+pub fn api_status(raw: &str) -> Option<String> {
+    api_error_re()
+        .captures(raw)
+        .map(|caps| caps["status"].to_string())
+}
+
+/// The `ErrorInfo` reason the raw executor error carries
+/// (`UNSUPPORTED_LOCATION`, `QUOTA_EXHAUSTED`).
+pub fn error_reason(raw: &str) -> Option<String> {
+    quota_reason(raw)
 }
 
 /// A failure a fresh executor run gets past: Google flaking on one model call,

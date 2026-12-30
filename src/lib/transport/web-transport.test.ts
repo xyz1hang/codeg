@@ -18,7 +18,10 @@ const nativeEvents = vi.hoisted(() => ({
   handler: null as ((event: "resumed" | "tunnel-ready") => void) | null,
 }))
 
+const reopenNativeRoute = vi.hoisted(() => vi.fn(async () => {}))
+
 vi.mock("../native-shell", () => ({
+  reopenNativeRoute,
   subscribeNativeEvents: (
     handler: (event: "resumed" | "tunnel-ready") => void
   ) => {
@@ -219,6 +222,26 @@ describe("WebTransport connection state machine", () => {
     expect(t.getConnectionSnapshot()).toBe("reconnecting")
   })
 
+  it("asks at least every 8s while the page is looked at, rarely while it is not", async () => {
+    const { ws } = connectReady()
+    fetchMock.mockRejectedValue(new TypeError("Failed to fetch"))
+
+    ws.drop()
+    await vi.advanceTimersByTimeAsync(63_000) // 1 + 2 + 4 + 8 + 8 …
+    const calls = fetchMock.mock.calls.length
+    await vi.advanceTimersByTimeAsync(8_000)
+    expect(fetchMock.mock.calls.length).toBe(calls + 1)
+
+    const seen = vi
+      .spyOn(document, "visibilityState", "get")
+      .mockReturnValue("hidden")
+    await vi.advanceTimersByTimeAsync(8_000) // the one already due
+    const hidden = fetchMock.mock.calls.length
+    await vi.advanceTimersByTimeAsync(24_000)
+    expect(fetchMock.mock.calls.length).toBe(hidden)
+    seen.mockRestore()
+  })
+
   it("reconnectNow() probes immediately without waiting for backoff", async () => {
     const { t, ws } = connectReady()
     fetchMock.mockResolvedValue(ok200())
@@ -234,16 +257,129 @@ describe("WebTransport connection state machine", () => {
     expect(t.getConnectionSnapshot()).toBe("connected")
   })
 
-  it("de-dupes concurrent probes (a button mash fires a single fetch)", () => {
+  it("drops an attempt under way for a new one, so only the last counts", async () => {
     const { t, ws } = connectReady()
-    // A probe that never settles, so the in-flight guard stays set.
-    fetchMock.mockReturnValue(new Promise(() => {}))
+    // One that never settles: a request on a network the phone has left.
+    fetchMock.mockReturnValueOnce(new Promise(() => {}))
+    fetchMock.mockResolvedValue(ok200())
 
     ws.drop()
     t.reconnectNow()
+    const signal = fetchMock.mock.calls[0][1].signal as AbortSignal
+    expect(signal.aborted).toBe(false)
     t.reconnectNow()
+    expect(signal.aborted).toBe(true)
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    await vi.advanceTimersByTimeAsync(0)
+    expect(MockWebSocket.instances).toHaveLength(2)
+  })
 
-    expect(fetchMock).toHaveBeenCalledTimes(1)
+  it("asks a quiet link for a sign of life, and makes a new one without any", async () => {
+    const { t, ws } = connectReady()
+    fetchMock.mockResolvedValue(ok200())
+    // Exactly what the server reads (`ClientMsg` in `web/ws_attach.rs`): it
+    // drops anything else without an answer.
+    const pings = () => ws.sent.filter((f) => f === '{"action":"ping"}').length
+
+    // The heartbeat: answered, the link stays.
+    await vi.advanceTimersByTimeAsync(20_000)
+    expect(pings()).toBe(1)
+    ws.onmessage?.({ data: '{"type":"pong"}' })
+    await vi.advanceTimersByTimeAsync(8_000)
+    expect(t.getConnectionSnapshot()).toBe("connected")
+
+    // The network changed: asked at once, and given up on soon.
+    t.nudge()
+    expect(pings()).toBe(2)
+    t.nudge()
+    expect(pings()).toBe(2)
+    await vi.advanceTimersByTimeAsync(2_500)
+    expect(t.getConnectionSnapshot()).toBe("reconnecting")
+    expect(lastWs()).not.toBe(ws)
+    lastWs().open()
+    lastWs().ready()
+    expect(t.getConnectionSnapshot()).toBe("connected")
+    t.destroy()
+  })
+
+  it("waits longer for a sign of life on a slow link", async () => {
+    fetchMock.mockResolvedValue(ok200())
+    const t = new WebTransport("http://localhost")
+    t.eventStream()
+    const ws = lastWs()
+    // TCP, TLS and the upgrade at three seconds a round trip.
+    await vi.advanceTimersByTimeAsync(9_000)
+    ws.open()
+    ws.ready()
+
+    t.nudge()
+    await vi.advanceTimersByTimeAsync(8_999)
+    expect(t.getConnectionSnapshot()).toBe("connected")
+    await vi.advanceTimersByTimeAsync(1)
+    expect(t.getConnectionSnapshot()).toBe("reconnecting")
+    t.destroy()
+  })
+
+  it("doesn't wait for minutes after a page that was suspended", async () => {
+    fetchMock.mockResolvedValue(ok200())
+    const t = new WebTransport("http://localhost")
+    t.eventStream()
+    const ws = lastWs()
+    // Opened, and got ready only once the page was back.
+    ws.open()
+    vi.setSystemTime(Date.now() + 5 * 60_000)
+    ws.ready()
+
+    t.nudge()
+    await vi.advanceTimersByTimeAsync(20_000)
+    expect(t.getConnectionSnapshot()).toBe("reconnecting")
+    t.destroy()
+  })
+
+  it("gives up a socket that never gets ready, and the next one later", async () => {
+    fetchMock.mockResolvedValue(ok200())
+    const t = new WebTransport("http://localhost")
+    t.eventStream()
+    const first = lastWs()
+
+    await vi.advanceTimersByTimeAsync(19_999)
+    expect(t.getConnectionSnapshot()).toBe("connected")
+    await vi.advanceTimersByTimeAsync(1)
+    expect(t.getConnectionSnapshot()).toBe("reconnecting")
+    await vi.advanceTimersByTimeAsync(1_000)
+    const second = lastWs()
+    expect(second).not.toBe(first)
+
+    await vi.advanceTimersByTimeAsync(39_999)
+    second.open()
+    second.ready()
+    expect(t.getConnectionSnapshot()).toBe("connected")
+    t.destroy()
+  })
+
+  it("tells what the link is at", async () => {
+    const t = new WebTransport("http://localhost")
+    const seen = vi.fn()
+    t.subscribeConnection(seen)
+    expect(t.getLinkSnapshot()).toMatchObject({
+      state: "connected",
+      everReady: false,
+      opening: false,
+    })
+    t.eventStream()
+    expect(t.getLinkSnapshot()).toMatchObject({ opening: true, trying: true })
+    expect(t.getLinkSnapshot()).toBe(t.getLinkSnapshot())
+    lastWs().open()
+    lastWs().ready()
+    expect(t.getLinkSnapshot()).toEqual({
+      state: "connected",
+      everReady: true,
+      opening: false,
+      trying: false,
+      reason: null,
+    })
+    expect(seen).toHaveBeenCalledTimes(2)
+    t.destroy()
   })
 
   it("aborts a hung probe at the timeout and resumes reconnecting", async () => {
@@ -263,6 +399,32 @@ describe("WebTransport connection state machine", () => {
 
     await vi.advanceTimersByTimeAsync(8000) // HEALTH_PROBE_TIMEOUT_MS → abort
     expect(t.getConnectionSnapshot()).toBe("reconnecting") // recovered, not hung
+  })
+
+  it("gives a probe twice the time after one that ran out of it", async () => {
+    const { t, ws } = connectReady()
+    const probes: AbortSignal[] = []
+    fetchMock.mockImplementation(
+      (_url: string, opts: { signal: AbortSignal }) =>
+        new Promise((_resolve, reject) => {
+          probes.push(opts.signal)
+          opts.signal.addEventListener("abort", () =>
+            reject(new DOMException("Aborted", "AbortError"))
+          )
+        })
+    )
+
+    ws.drop()
+    await vi.advanceTimersByTimeAsync(1_000)
+    await vi.advanceTimersByTimeAsync(8_000)
+    expect(probes[0].aborted).toBe(true)
+    await vi.advanceTimersByTimeAsync(2_000)
+    expect(probes).toHaveLength(2)
+    await vi.advanceTimersByTimeAsync(15_999)
+    expect(probes[1].aborted).toBe(false)
+    await vi.advanceTimersByTimeAsync(1)
+    expect(probes[1].aborted).toBe(true)
+    t.destroy()
   })
 
   it("ignores a late onclose after destroy() and schedules nothing", async () => {
@@ -411,6 +573,75 @@ describe("WebTransport inside the mobile app", () => {
     expect(nativeEvents.handler).toBeNull()
   })
 
+  const fromApp = (code: string) =>
+    new Response("", { status: 502, headers: { "x-codeg-native-error": code } })
+
+  it("holds what the page asks as it starts until the computer is reached", async () => {
+    const t = new WebTransport("http://localhost")
+    const unsent = fromApp("host_offline")
+    unsent.headers.set("x-codeg-native-unsent", "1")
+    fetchMock.mockResolvedValueOnce(unsent)
+    fetchMock.mockResolvedValue(new Response('"answer"'))
+    const answer = t.call("get_thing")
+    const settled = vi.fn()
+    void answer.then(settled)
+    await vi.advanceTimersByTimeAsync(5_000)
+    expect(settled).not.toHaveBeenCalled()
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    lastWs().open()
+    lastWs().ready()
+    await expect(answer).resolves.toBe("answer")
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    // Once it was reached, a failure is the caller's to deal with.
+    fetchMock.mockResolvedValueOnce(fromApp("host_offline"))
+    await expect(t.call("get_thing")).rejects.toMatchObject({
+      code: "network_error",
+    })
+    t.destroy()
+  })
+
+  it("never repeats a request that the computer may have got", async () => {
+    const t = new WebTransport("http://localhost")
+    // The tunnel broke with the request on its way.
+    fetchMock.mockResolvedValueOnce(fromApp("unreachable"))
+    await expect(t.call("do_thing")).rejects.toMatchObject({
+      code: "network_error",
+    })
+    fetchMock.mockRejectedValueOnce(new TypeError("Failed to fetch"))
+    await expect(t.call("do_thing")).rejects.toThrow("Failed to fetch")
+    await vi.advanceTimersByTimeAsync(5_000)
+    expect(fetchMock).toHaveBeenCalledTimes(2)
+    t.destroy()
+  })
+
+  it("says that the computer no longer takes the phone", async () => {
+    const { t } = connectReady()
+    fetchMock.mockResolvedValue(fromApp("revoked"))
+    await expect(t.call("get_thing")).rejects.toThrow("Unauthorized")
+    expect(t.getLinkSnapshot()).toMatchObject({
+      state: "unauthorized",
+      reason: "revoked",
+    })
+    t.destroy()
+  })
+
+  it("asks the app for another way before trying a failed one again", async () => {
+    reopenNativeRoute.mockClear()
+    const { t, ws } = connectReady()
+    fetchMock.mockResolvedValue(fromApp("host_offline"))
+    ws.drop()
+    await vi.advanceTimersByTimeAsync(1_000)
+    // A drop alone does not say the way is gone.
+    expect(reopenNativeRoute).not.toHaveBeenCalled()
+    expect(t.getLinkSnapshot().reason).toBe("host_offline")
+    await vi.advanceTimersByTimeAsync(2_000)
+    expect(reopenNativeRoute).toHaveBeenCalledTimes(1)
+    t.retryNow()
+    await vi.advanceTimersByTimeAsync(0)
+    expect(reopenNativeRoute).toHaveBeenCalledTimes(2)
+    t.destroy()
+  })
+
   it("leaves a session-expired dialog alone", async () => {
     const { t, ws } = connectReady()
     fetchMock.mockResolvedValue(resp401())
@@ -539,6 +770,123 @@ describe("WebTransport.call", () => {
       t.call("extensions_logs", {}, { signal: early.signal })
     ).rejects.toMatchObject({ name: "AbortError" })
     expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  const answers = (body: string) => ({
+    status: 200,
+    ok: true,
+    text: async () => body,
+  })
+  const failsWith = (status: number, error: unknown = null) => ({
+    status,
+    ok: false,
+    headers: new Headers(),
+    json: async () => error,
+  })
+
+  it("asks again for an answer that got lost, when told that it may", async () => {
+    const t = new WebTransport("http://localhost")
+    fetchMock
+      .mockRejectedValueOnce(new TypeError("Failed to fetch"))
+      // A proxy that did not reach the server.
+      .mockResolvedValueOnce(failsWith(502))
+      .mockResolvedValue(answers('"here"'))
+
+    const answer = t.call("find", { id: 1 }, { untilAnswered: true })
+    await vi.advanceTimersByTimeAsync(3_000)
+
+    await expect(answer).resolves.toBe("here")
+    expect(fetchMock).toHaveBeenCalledTimes(3)
+    const bodies = fetchMock.mock.calls.map(([, init]) => init.body)
+    expect(new Set(bodies)).toEqual(new Set(['{"id":1}']))
+  })
+
+  it.each([
+    ["an error of its own", failsWith(500, { code: "x", message: "no" })],
+    ["a command it does not know", failsWith(404)],
+  ])("does not ask the server again after %s", async (_what, refusal) => {
+    const t = new WebTransport("http://localhost")
+    fetchMock.mockResolvedValue(refusal)
+
+    await expect(
+      t.call("find", {}, { untilAnswered: true })
+    ).rejects.toBeTruthy()
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it("never repeats a call that was not said to bear it", async () => {
+    const t = new WebTransport("http://localhost")
+    fetchMock.mockRejectedValue(new TypeError("Failed to fetch"))
+
+    await expect(t.call("acp_prompt")).rejects.toBeInstanceOf(TypeError)
+    await vi.advanceTimersByTimeAsync(60_000)
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+  })
+
+  it("asks again at once over the new link, not when the old request runs out", async () => {
+    const { t, ws } = connectReady()
+    const asks: AbortSignal[] = []
+    fetchMock.mockImplementation(
+      async (url: string, opts: { signal: AbortSignal }) => {
+        if (url.endsWith("/api/health")) return ok200()
+        asks.push(opts.signal)
+        return asks.length === 1 ? new Promise(() => {}) : answers('"here"')
+      }
+    )
+    const answer = t.call("find", {}, { untilAnswered: true })
+    await vi.advanceTimersByTimeAsync(0)
+
+    ws.drop()
+    await vi.advanceTimersByTimeAsync(1_000)
+    lastWs().open()
+    lastWs().ready()
+
+    await expect(answer).resolves.toBe("here")
+    expect(asks).toHaveLength(2)
+    expect(asks[0].aborted).toBe(true)
+    t.destroy()
+  })
+
+  it("gives a body that keeps coming in all its time, and one that stopped its limit", async () => {
+    const t = new WebTransport("http://localhost")
+    let body!: ReadableStreamDefaultController<Uint8Array>
+    fetchMock.mockImplementation(
+      async (_url: string, opts: { signal: AbortSignal }) => ({
+        status: 200,
+        ok: true,
+        body: new ReadableStream<Uint8Array>({
+          start(controller) {
+            body = controller
+            opts.signal.addEventListener("abort", () =>
+              controller.error(new DOMException("Aborted", "AbortError"))
+            )
+          },
+        }),
+      })
+    )
+    const piece = (text: string) => body.enqueue(new TextEncoder().encode(text))
+
+    const slow = t.call("history", {}, { timeoutMs: 1_000 })
+    await vi.advanceTimersByTimeAsync(900)
+    piece("[1,")
+    await vi.advanceTimersByTimeAsync(900)
+    piece("2,")
+    await vi.advanceTimersByTimeAsync(900)
+    piece("3]")
+    body.close()
+    await expect(slow).resolves.toEqual([1, 2, 3])
+
+    const stopped = t
+      .call("history", {}, { timeoutMs: 1_000 })
+      .catch((error: unknown) => error)
+    await vi.advanceTimersByTimeAsync(0)
+    piece("[1,")
+    await vi.advanceTimersByTimeAsync(1_000)
+    // By its name a sender knows that the server may have the message.
+    expect(await stopped).toMatchObject({
+      name: "TimeoutError",
+      message: "Request timed out",
+    })
   })
 })
 

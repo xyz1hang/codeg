@@ -23,6 +23,9 @@ export type NativeFeature =
   | "theme"
   | "insets"
   | "push"
+  | "reconnect"
+  | "microphone"
+  | "keep-awake"
 
 export interface NativeShellInfo {
   contract: number
@@ -84,6 +87,7 @@ export async function hasNativeFeature(
 export function resetNativeShellForTests(): void {
   infoRequest = null
   knownInfo = null
+  keepAwakeCalls = Promise.resolve()
   eventSource?.close()
   eventSource = null
   eventHandlers.clear()
@@ -119,12 +123,37 @@ function post(path: string, body: unknown): Promise<Response> {
   })
 }
 
-/** Shows the app's list of computers (leaving this page). */
-export async function openNativeSwitcher(): Promise<void> {
-  await fetch(`${NATIVE_PATH}/switcher`, {
+/**
+ * Shows the app's list of computers (leaving this page). `removed`: with
+ * word on this one's row that it no longer takes this phone, and the way to
+ * add it again (an app too old for that shows the list alone).
+ */
+export async function openNativeSwitcher(removed = false): Promise<void> {
+  const query = removed ? "?reason=revoked" : ""
+  await fetch(`${NATIVE_PATH}/switcher${query}`, {
     method: "POST",
     credentials: "same-origin",
   })
+}
+
+/**
+ * Has the app look for this page's computer again: check the tunnel it holds
+ * and make a new one if that is dead, take the relay when the computer no
+ * longer answers on this network. Resolves when it is done, or at once where
+ * the app offers no such thing. Never rejects: what comes of it shows in the
+ * requests after it.
+ */
+export async function reopenNativeRoute(signal?: AbortSignal): Promise<void> {
+  if (!nativeFeatureNow("reconnect")) return
+  try {
+    await fetch(`${NATIVE_PATH}/reconnect`, {
+      method: "POST",
+      credentials: "same-origin",
+      signal,
+    })
+  } catch {
+    // The requests after it say what is wrong.
+  }
 }
 
 // ---- Opening outside the app -----------------------------------------------
@@ -290,6 +319,28 @@ export function installNativeDownloads(
     URL.createObjectURL = createObjectURL
     URL.revokeObjectURL = revokeObjectURL
   }
+}
+
+// ---- Voice input -----------------------------------------------------------
+
+let keepAwakeCalls: Promise<void> = Promise.resolve()
+
+/**
+ * Keeps the phone's screen on, when the app can (while recording). Calls take
+ * effect one after another, so the last one decides. The app lets the screen
+ * go by itself when this page is left or the app goes to the background.
+ * Never rejects.
+ */
+export function setKeepAwake(on: boolean): Promise<void> {
+  keepAwakeCalls = keepAwakeCalls.then(async () => {
+    if (!(await hasNativeFeature("keep-awake"))) return
+    try {
+      await post("keep-awake", { on })
+    } catch {
+      // The screen may go off: nothing to report.
+    }
+  })
+  return keepAwakeCalls
 }
 
 // ---- Haptics, theme, insets ------------------------------------------------

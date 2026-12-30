@@ -379,6 +379,10 @@ pub struct ExtensionContributions {
     pub media: BTreeMap<String, String>,
     /// Interface themes.
     pub themes: Vec<ThemeContribution>,
+    /// Every drawing the themes' decors name: package path → what is in the
+    /// file. Left out when there are none.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub drawings: BTreeMap<String, Value>,
     /// Terminal color schemes.
     pub terminal_themes: Vec<TerminalThemeContribution>,
     /// Quick messages.
@@ -392,6 +396,10 @@ pub struct ExtensionContributions {
     pub settings: Option<SettingsSchema>,
     /// Panels, with their current spec and state.
     pub panels: Vec<PanelView>,
+    /// Whether its pages stay mounted while another page is shown: the
+    /// user's choice, else the manifest's `keepPagesAlive`. Absent: no.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub keep_pages_alive: bool,
     /// Status bar items, in manifest order (items the process has not set
     /// yet are hidden).
     pub status_bar: Vec<StatusBarItem>,
@@ -576,6 +584,16 @@ pub enum DeltaChange {
         /// The badge now.
         badge: NavBadge,
     },
+    /// Whether the extension's pages stay mounted changed (the user
+    /// switched it).
+    KeepPagesAlive {
+        /// The current activation.
+        activation: ActivationId,
+        /// Which bytes that activation runs.
+        revision: Revision,
+        /// What holds now.
+        keep_pages_alive: bool,
+    },
     /// The instance's activation changed: update the activation table.
     Activation {
         /// What happened.
@@ -593,14 +611,15 @@ pub enum DeltaChange {
 }
 
 impl DeltaChange {
-    /// The activation a panel, status bar or badge change came from: the
-    /// one the activation table must hold for the change to apply. `None`
-    /// for an activation change.
+    /// The activation a panel, status bar, badge or keep-pages change is
+    /// about: the one the activation table must hold for the change to
+    /// apply. `None` for an activation change.
     pub fn source_activation(&self) -> Option<&ActivationId> {
         match self {
             DeltaChange::PanelPost { activation, .. }
             | DeltaChange::StatusBar { activation, .. }
-            | DeltaChange::NavBadge { activation, .. } => Some(activation),
+            | DeltaChange::NavBadge { activation, .. }
+            | DeltaChange::KeepPagesAlive { activation, .. } => Some(activation),
             DeltaChange::Activation { .. } => None,
         }
     }

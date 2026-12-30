@@ -7,6 +7,7 @@
 
 import { keepHarnessLinkForLogin } from "@/lib/harness-link"
 import { isRelayEmbedded } from "@/lib/relay/embedded"
+import { isNativeShell } from "@/lib/transport/detect"
 import { keepSrnResultForLogin } from "@/lib/srn-account/web-result"
 
 // The browser's credential: its own device token (`cdt_…`, see
@@ -59,23 +60,62 @@ export function unauthorizedSource(
   // Inside the relay Shell the Host's bridge authenticates every request;
   // a 401 there is not something a token typed in here could fix.
   if (isRelayEmbedded()) return "proxy"
-  if (isProxyAuthenticated() && !getCodegToken()) return "proxy"
+  // In the mobile app the challenge says it: Codeg's own means the computer
+  // no longer takes this phone, any other is a proxy's in front of it.
+  if (!isNativeShell() && isProxyAuthenticated() && !getCodegToken()) {
+    return "proxy"
+  }
   return CODEG_CHALLENGE.test((challenge ?? "").trim()) ? "codeg" : "proxy"
 }
 
 /**
  * Admitted without a token: by a proxy in front of Codeg, or — inside the
- * relay Shell — by the Host's relay bridge, which drops whatever
- * authorization the request carries and puts in its own.
+ * relay Shell or the mobile app — by what carries the page's requests, which
+ * drops whatever authorization they have and puts in the device's own.
  */
 export function isProxyAuthenticated(): boolean {
-  if (isRelayEmbedded()) return true
+  if (isRelayEmbedded() || isNativeShell()) return true
   return localStorage.getItem(PROXY_AUTH_KEY) === "1"
 }
 
 /** A token, or a proxy that admitted this browser without one. */
 export function hasCodegCredentials(): boolean {
   return Boolean(getCodegToken()) || isProxyAuthenticated()
+}
+
+/**
+ * What the server's health check answers `token` (empty: none), or `null`
+ * when it cannot be reached. A server that takes the request and never
+ * answers counts as unreachable, rather than holding the page, or a
+ * subscription waiting on this, forever.
+ */
+async function askHealth(token: string): Promise<Response | null> {
+  const controller = new AbortController()
+  const timeout = setTimeout(() => controller.abort(), PROBE_TIMEOUT_MS)
+  try {
+    return await fetch("/api/health", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...codegAuthHeaders(token),
+      },
+      body: "{}",
+      signal: controller.signal,
+    })
+  } catch {
+    return null
+  } finally {
+    clearTimeout(timeout)
+  }
+}
+
+/**
+ * Whether this browser holds a token the server still takes, so there is
+ * nothing to sign in for.
+ */
+export async function isStoredTokenAccepted(): Promise<boolean> {
+  const token = getCodegToken()
+  return token !== "" && (await askHealth(token))?.ok === true
 }
 
 /**
@@ -89,23 +129,8 @@ export async function probeProxyAuthentication(): Promise<
   // The relay bridge vouches for every request from the Shell: there is
   // nothing to ask, and no login page to send this browser to.
   if (isRelayEmbedded()) return "proxy"
-  // A server that takes the request and never answers counts as unreachable,
-  // rather than holding the page, or a subscription waiting on this, forever.
-  const controller = new AbortController()
-  const timeout = setTimeout(() => controller.abort(), PROBE_TIMEOUT_MS)
-  let res: Response
-  try {
-    res = await fetch("/api/health", {
-      method: "POST",
-      headers: { "Content-Type": "application/json", ...codegAuthHeaders("") },
-      body: "{}",
-      signal: controller.signal,
-    })
-  } catch {
-    return "unreachable"
-  } finally {
-    clearTimeout(timeout)
-  }
+  const res = await askHealth("")
+  if (!res) return "unreachable"
   if (res.ok) {
     localStorage.setItem(PROXY_AUTH_KEY, "1")
     return "proxy"
@@ -234,9 +259,12 @@ export function pendingDeviceTokenExchange(): Promise<void> | null {
 
 /**
  * Signs this browser in with the shared access token (the login form):
- * stores it and exchanges it for a device token right away.
+ * stores it and exchanges it for a device token right away. A browser whose
+ * device token still works keeps it: exchanging again would only add a second
+ * device for the same browser.
  */
 export async function signInWithAccessToken(token: string): Promise<void> {
+  if (isDeviceToken(getCodegToken()) && (await isStoredTokenAccepted())) return
   localStorage.setItem(TOKEN_KEY, token)
   await ensureDeviceToken()
 }

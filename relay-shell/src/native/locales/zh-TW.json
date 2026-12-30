@@ -7,6 +7,7 @@
   "list.empty.step2": "掃描它顯示的 QR 碼，或填入位址和存取權杖。",
   "list.plaintext": "未加密",
   "list.version": "Codeg {version}",
+  "list.privacy": "隱私權政策",
   "list.more": "{name} 的更多操作",
   "list.rename": "重新命名",
   "list.remove": "移除",
@@ -168,5 +169,5 @@
   "error.srnHostNotFound.title": "{name} 不在你的 SpaceRing 帳號中",
   "error.srnHostNotFound.body": "它可能已登出 SpaceRing。請重新整理清單，或在電腦上 Codeg 的中繼設定裡重新登入。",
   "opening.connecting": "正在連線至 {name}…",
-  "opening.list": "電腦列表"
+  "opening.downloading": "正在下載介面…"
 }

@@ -19,14 +19,14 @@ import type { ImperativePanelGroupHandle } from "react-resizable-panels"
 import { FolderTitleBar } from "@/components/layout/folder-title-bar"
 import { Sidebar } from "@/components/layout/sidebar"
 import { StatusBar } from "@/components/layout/status-bar"
+import { IslandSeam } from "@/components/layout/island-seam"
+import { ThemeScene } from "@/components/theme-scene"
 import { useSidebarContext } from "@/contexts/sidebar-context"
 import { useWorkbenchRoute } from "@/contexts/workbench-route-context"
 import {
-  WorkbenchRoutePage,
-  WorkbenchRouteStrip,
-  useHasWorkbenchRouteStrip,
-} from "@/components/workbench/workbench-content"
-import { WorkbenchTitleAsTab } from "@/components/workbench/workbench-page-title"
+  NarrowWorkbenchOverlay,
+  WorkbenchOverlay,
+} from "@/components/workbench/workbench-overlay"
 import { useAuxPanelContext } from "@/contexts/aux-panel-context"
 import { useTerminalContext } from "@/contexts/terminal-context"
 import {
@@ -421,6 +421,7 @@ function WorkspaceContent({ children }: { children: React.ReactNode }) {
                     {convHoldsRight && (
                       <ChromeReserve width={rightCornerWidth} />
                     )}
+                    <IslandSeam />
                   </div>
                 )}
                 {/* Pane activation lives on the CONTENT, not the top bar: clicking
@@ -532,6 +533,7 @@ function WorkspaceContent({ children }: { children: React.ReactNode }) {
                     <FileWorkspaceTabBar />
                   </div>
                   {fileHoldsRight && <ChromeReserve width={rightCornerWidth} />}
+                  <IslandSeam />
                 </div>
                 {/* Pane activation on the file content + its detail header, not
                     the top bar (see the conversation section). */}
@@ -552,32 +554,7 @@ function WorkspaceContent({ children }: { children: React.ReactNode }) {
           </ResizablePanel>
         </ResizablePanelGroup>
       </KeptMountedSurface>
-      {!isConversations ? (
-        // The canvas, as around the conversation it covers (transparent under
-        // a workspace background image — the conversation beneath is
-        // `invisible`, so nothing else paints through): the window-chrome
-        // strip on it, the page one island below.
-        <div className="absolute inset-0 z-40 flex flex-col bg-canvas ws-transparent-bg">
-          <WorkbenchTitleAsTab>
-            {/* Window-chrome strip: reserves the fixed corner overlays' h-10
-                band, seats the active route's title on the island as a tab
-                (its × goes back to the conversations), and keeps the empty
-                middle as a window-drag region. Its left reserve slides with
-                the sidebar like the tab strips' do. */}
-            <div className="island-strip flex h-10 shrink-0 items-stretch">
-              <ChromeReserve width={leftCornerWidth} />
-              <WorkbenchRouteStrip />
-              <div data-tauri-drag-region className="h-full min-w-0 flex-1" />
-            </div>
-            <div
-              className="island-bg relative min-h-0 flex-1 overflow-hidden rounded-xl"
-              data-island=""
-            >
-              <WorkbenchRoutePage />
-            </div>
-          </WorkbenchTitleAsTab>
-        </div>
-      ) : null}
+      <WorkbenchOverlay leftCornerWidth={leftCornerWidth} />
     </div>
   )
 }
@@ -586,7 +563,6 @@ function MobileWorkspaceContent({ children }: { children: React.ReactNode }) {
   const { mode, activePane } = useWorkspaceView()
   const { activateConversationPane } = useWorkspaceActions()
   const { isConversations } = useWorkbenchRoute()
-  const hasRouteStrip = useHasWorkbenchRouteStrip()
 
   const showConversation =
     mode === "conversation" || activePane === "conversation"
@@ -617,21 +593,7 @@ function MobileWorkspaceContent({ children }: { children: React.ReactNode }) {
           {children}
         </MobileWorkspacePanes>
       </KeptMountedSurface>
-      {!isConversations ? (
-        // Same canvas as the desktop overlay: conversation-identical background
-        // (opaque normally, transparent under a workspace background image).
-        <div className="absolute inset-0 z-40 flex flex-col bg-background ws-transparent-bg">
-          {hasRouteStrip ? (
-            <div className="flex h-10 shrink-0 items-stretch border-b border-border/50 ws-chrome-border">
-              <WorkbenchRouteStrip />
-              <div className="min-w-0 flex-1" />
-            </div>
-          ) : null}
-          <div className="min-h-0 flex-1">
-            <WorkbenchRoutePage />
-          </div>
-        </div>
-      ) : null}
+      <NarrowWorkbenchOverlay />
     </div>
   )
 }
@@ -1397,7 +1359,7 @@ function FolderLayoutShell({ children }: { children: React.ReactNode }) {
               "--ws-image-repeat": fillStyle.repeat,
               "--ws-image-blur": `${workspaceBgImageBlur}px`,
               "--ws-image-base": "var(--canvas)",
-              "--ws-veil": `color-mix(in oklch, var(--island-surface) ${Math.round(
+              "--ws-veil": `color-mix(in srgb, var(--island-surface) ${Math.round(
                 workspaceBgMaskOpacity * 100
               )}%, transparent)`,
             } as CSSProperties)
@@ -1432,7 +1394,7 @@ function FolderLayoutShell({ children }: { children: React.ReactNode }) {
             aria-hidden
             className="pointer-events-none absolute inset-0 -z-10"
             style={{
-              backgroundColor: `color-mix(in oklch, var(${
+              backgroundColor: `color-mix(in srgb, var(${
                 isMobile ? "--background" : "--canvas"
               }) ${Math.round(workspaceBgMaskOpacity * 100)}%, transparent)`,
             }}
@@ -1445,6 +1407,8 @@ function FolderLayoutShell({ children }: { children: React.ReactNode }) {
           )}
         </>
       )}
+      {/* 扩展主题自带的场景：没有自己的背景图时铺在岛下面。窄屏没有岛，不铺。 */}
+      {!isMobile && <ThemeScene />}
       {/* Global shortcuts + the search / remote-directory dialogs (formerly
           owned by the full-width FolderTitleBar). Mounted on both platforms. */}
       <WorkspaceChromeController />

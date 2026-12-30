@@ -20,6 +20,7 @@ import {
   isSyncedAppearanceKey,
   mirrorAppearanceOnLaunch,
   readSyncedAppearance,
+  scheduleAppearanceMirror,
 } from "./appearance-sync"
 
 /** Appearance keys that stay on their machine, and why. Every
@@ -36,6 +37,9 @@ const DEVICE_LOCAL = new Set([
   // on one backend, and which backend a window talks to differs per window.
   appearanceScript.STORAGE_KEY_EXTENSION_THEME,
   appearanceScript.STORAGE_KEY_EXTENSION_THEME_CACHE,
+  // How much of that theme's scene to show: they go with it.
+  appearanceScript.STORAGE_KEY_THEME_SCENE,
+  appearanceScript.STORAGE_KEY_THEME_MOTION,
   appearanceScript.STORAGE_KEY_TERMINAL_COLORS,
 ])
 
@@ -46,7 +50,9 @@ beforeEach(() => {
   vi.useFakeTimers()
 })
 
-afterEach(() => {
+afterEach(async () => {
+  // Deliver what a test left scheduled, or its keys show up in the next one.
+  await vi.runAllTimersAsync()
   vi.useRealTimers()
 })
 
@@ -153,6 +159,7 @@ describe("adoptSyncedAppearance", () => {
     await vi.runAllTimersAsync()
     expect(call).toHaveBeenCalledWith("config_sync_mirror_appearance", {
       values: { "codeg-theme-color": "red" },
+      changed: ["codeg-theme-color"],
     })
   })
 
@@ -163,6 +170,29 @@ describe("adoptSyncedAppearance", () => {
   })
 })
 
+describe("scheduleAppearanceMirror", () => {
+  it("names a change again when the mirror that carried it failed", async () => {
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {})
+    call.mockRejectedValueOnce(new Error("offline"))
+    scheduleAppearanceMirror(["codeg-zoom-level"])
+    await vi.runAllTimersAsync()
+    scheduleAppearanceMirror(["theme"])
+    await vi.runAllTimersAsync()
+    scheduleAppearanceMirror(["codeg-ui-font"])
+    await vi.runAllTimersAsync()
+    logged.mockRestore()
+
+    const changed = (call.mock.calls as unknown[][]).map(
+      ([, args]) => (args as { changed: string[] }).changed
+    )
+    expect(changed).toEqual([
+      ["codeg-zoom-level"],
+      ["codeg-zoom-level", "theme"],
+      ["codeg-ui-font"],
+    ])
+  })
+})
+
 describe("mirrorAppearanceOnLaunch", () => {
   it("mirrors a local desktop window's appearance", async () => {
     window.localStorage.setItem("codeg-zoom-level", "125")
@@ -170,6 +200,7 @@ describe("mirrorAppearanceOnLaunch", () => {
     await vi.runAllTimersAsync()
     expect(call).toHaveBeenCalledWith("config_sync_mirror_appearance", {
       values: { "codeg-zoom-level": "125" },
+      changed: [],
     })
   })
 

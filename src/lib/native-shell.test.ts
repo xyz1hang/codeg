@@ -18,8 +18,11 @@ import {
   nativeFeatureNow,
   nativeHaptic,
   openExternalNatively,
+  openNativeSwitcher,
+  reopenNativeRoute,
   resetNativeShellForTests,
   saveFileNatively,
+  setKeepAwake,
   setNativePush,
   shareFileNatively,
   subscribeNativeEvents,
@@ -103,6 +106,7 @@ describe("in a browser", () => {
     expect(openExternalNatively("https://example.com/")).toBe(false)
     expect(await saveFileNatively(new Blob(["x"]), "a.txt")).toBeNull()
     nativeHaptic("light")
+    await setKeepAwake(true)
     subscribeNativeEvents(() => {})
     expect(fetchMock).not.toHaveBeenCalled()
     expect(FakeEventSource.instances).toHaveLength(0)
@@ -200,6 +204,44 @@ describe("in the mobile app", () => {
       ([, init]) => JSON.parse((init as RequestInit).body as string).kind
     )
     expect(kinds).toEqual(["warning"])
+  })
+
+  it("keeps the screen on in the order asked, only when offered", async () => {
+    const fetchMock = stubApp(["keep-awake"])
+    // The app takes its time over the first one.
+    let answer: () => void = () => {}
+    const slow = new Promise<void>((resolve) => {
+      answer = resolve
+    })
+    const base = fetchMock.getMockImplementation()!
+    fetchMock.mockImplementation(async (url: string, init?: RequestInit) => {
+      if (init?.body === '{"on":true}') await slow
+      return base(url, init)
+    })
+    const sent = () =>
+      callsTo(fetchMock, "/v1/keep-awake").map(
+        ([, init]) => JSON.parse((init as RequestInit).body as string).on
+      )
+    void setKeepAwake(true)
+    const off = setKeepAwake(false)
+    await vi.waitFor(() => expect(sent()).toEqual([true]))
+    answer()
+    await off
+    expect(sent()).toEqual([true, false])
+
+    resetNativeShellForTests()
+    const older = stubApp(["haptics"])
+    await setKeepAwake(true)
+    expect(callsTo(older, "/v1/keep-awake")).toHaveLength(0)
+  })
+
+  it("does not fail when the app cannot be asked for the screen", async () => {
+    const fetchMock = stubApp(["keep-awake"])
+    await loadNativeShellInfo()
+    fetchMock.mockRejectedValueOnce(new TypeError("Failed to fetch"))
+    await expect(setKeepAwake(true)).resolves.toBeUndefined()
+    await setKeepAwake(false)
+    expect(callsTo(fetchMock, "/v1/keep-awake")).toHaveLength(2)
   })
 
   it("puts the app's insets on the page", () => {
@@ -384,5 +426,41 @@ describe("in the mobile app", () => {
     const failure = await setNativePush(false).catch((err: unknown) => err)
     expect(failure).toBeInstanceOf(NativePushError)
     expect((failure as NativePushError).reason).toBe("not_reachable")
+  })
+})
+
+describe("the way to the computer", () => {
+  beforeEach(() => {
+    w.__CODEG_MOBILE__ = { shell: 1, platform: "ios", version: "2.0.0" }
+  })
+  afterEach(() => {
+    delete w.__CODEG_MOBILE__
+    resetNativeShellForTests()
+    vi.unstubAllGlobals()
+  })
+
+  it("asks the app for another only where it can", async () => {
+    let fetchMock = stubApp(["switcher"])
+    await loadNativeShellInfo()
+    await reopenNativeRoute()
+    expect(callsTo(fetchMock, "/v1/reconnect")).toHaveLength(0)
+
+    resetNativeShellForTests()
+    fetchMock = stubApp(["switcher", "reconnect"])
+    await loadNativeShellInfo()
+    await reopenNativeRoute()
+    expect(callsTo(fetchMock, "/v1/reconnect")).toHaveLength(1)
+    // The app gone meanwhile: the requests after it say so.
+    fetchMock.mockRejectedValue(new TypeError("Failed to fetch"))
+    await expect(reopenNativeRoute()).resolves.toBeUndefined()
+  })
+
+  it("tells the switcher when the computer removed the phone", async () => {
+    const fetchMock = stubApp(["switcher"])
+    await openNativeSwitcher()
+    await openNativeSwitcher(true)
+    const urls = callsTo(fetchMock, "/v1/switcher").map(([url]) => String(url))
+    expect(urls[0]).toMatch(/\/switcher$/)
+    expect(urls[1]).toMatch(/\/switcher\?reason=revoked$/)
   })
 })

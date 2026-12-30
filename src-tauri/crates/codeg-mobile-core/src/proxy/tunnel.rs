@@ -24,7 +24,7 @@ use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Role};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::WebSocketStream;
 
-use super::forward::{has_body, is_hop_by_hop, unreachable, RESPONSE_DROPPED};
+use super::forward::{has_body, is_hop_by_hop, never_sent, unreachable, RESPONSE_DROPPED};
 use super::guard::is_websocket_upgrade;
 use super::{full, AppInfo, Body, BoxError, Target};
 use crate::relay::RelayConnection;
@@ -84,11 +84,16 @@ pub(super) async fn forward(
     target: &Target,
     req: Request<Incoming>,
 ) -> Response<Body> {
-    let tunnel = match connection.tunnel().await {
+    let tunnel = match connection.tunnel_for_page().await {
         Ok(tunnel) => tunnel,
         Err(err) => {
             tracing::warn!(target: "codeg_mobile::proxy", "no tunnel to {}: {err}", target.host_id);
-            return unreachable(app, target, req.headers(), relay_error_code(err.code()));
+            return never_sent(unreachable(
+                app,
+                target,
+                req.headers(),
+                relay_error_code(err.code()),
+            ));
         }
     };
     if is_websocket_upgrade(req.headers()) {
@@ -282,11 +287,13 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert("content-type", HeaderValue::from_static("application/json"));
         headers.insert("x-codeg-timeout-ms", HeaderValue::from_static("5000"));
+        // The arguments of a call whose body is audio.
+        headers.insert("x-codeg-args", HeaderValue::from_static("%7B%7D"));
         headers.insert("cookie", HeaderValue::from_static("codeg_native_41000=s"));
         headers.insert("authorization", HeaderValue::from_static("Bearer x"));
         headers.insert("origin", HeaderValue::from_static("http://127.0.0.1:41000"));
         let names: Vec<String> = request_headers(&headers).into_iter().map(|(n, _)| n).collect();
-        assert_eq!(names, ["content-type", "x-codeg-timeout-ms"]);
+        assert_eq!(names, ["content-type", "x-codeg-timeout-ms", "x-codeg-args"]);
     }
 
     #[test]

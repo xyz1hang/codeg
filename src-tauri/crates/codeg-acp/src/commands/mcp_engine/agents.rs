@@ -103,7 +103,13 @@ pub fn spec(app: McpAppType) -> AgentSpec {
         // (`mcp-server-enablement.json`), and an entry takes no key the
         // settings schema does not list.
         McpAppType::Gemini => (ALL_TRANSPORTS, CodegSession, DisableFlag::NONE, false),
-        McpAppType::OpenClaw => (ALL_TRANSPORTS, AgentFile, DisableFlag::NONE, true),
+        // Listed only, but its `enabled: false` is still what the page shows.
+        McpAppType::OpenClaw => (
+            ALL_TRANSPORTS,
+            AgentFile,
+            DisableFlag::enabled_false(),
+            true,
+        ),
         // `disabled: true`; OpenCode 2 has no SSE client.
         McpAppType::OpenCode => (NO_SSE, AgentFile, DisableFlag::disabled_true(), false),
         McpAppType::Cline => (
@@ -160,8 +166,15 @@ pub fn spec(app: McpAppType) -> AgentSpec {
         ),
         McpAppType::Antigravity => (ALL_TRANSPORTS, AgentFile, DisableFlag::NONE, false),
         McpAppType::Kiro => (NO_SSE, AgentFile, DisableFlag::disabled_true(), false),
-        // A third-party pi extension reads this file; pi itself has no MCP.
-        McpAppType::Pi => (ALL_TRANSPORTS, AgentFile, DisableFlag::NONE, true),
+        // Listed only, like OpenClaw. pi reads this file itself since 0.99
+        // (before that, only a third-party extension did) and leaves out a
+        // server with `enabled: false`.
+        McpAppType::Pi => (
+            ALL_TRANSPORTS,
+            AgentFile,
+            DisableFlag::enabled_false(),
+            true,
+        ),
         McpAppType::ZCode => (
             STDIO_ONLY,
             CodegSession,
@@ -176,6 +189,8 @@ pub fn spec(app: McpAppType) -> AgentSpec {
             DisableFlag::disabled_true(),
             false,
         ),
+        // `copilot mcp disable` writes the CLI's settings, not the entry.
+        McpAppType::Copilot => (ALL_TRANSPORTS, AgentFile, DisableFlag::NONE, false),
     };
     AgentSpec {
         app,
@@ -208,6 +223,7 @@ pub fn agent_type_of(app: McpAppType) -> AgentType {
         McpAppType::Trae => AgentType::Trae,
         McpAppType::CommandCode => AgentType::CommandCode,
         McpAppType::MiniMaxCode => AgentType::MiniMaxCode,
+        McpAppType::Copilot => AgentType::Copilot,
     }
 }
 
@@ -383,6 +399,9 @@ pub fn resolve_paths(app: McpAppType, env: &AgentEnv) -> AgentPaths {
         }
         McpAppType::CommandCode => crate::acp::command_code::command_code_mcp_json_path(),
         McpAppType::MiniMaxCode => crate::acp::minimax_code::mcp_json_path(),
+        McpAppType::Copilot => {
+            crate::parsers::copilot::resolve_copilot_home_dir_for_env(env).join("mcp-config.json")
+        }
     };
     AgentPaths {
         servers,
@@ -512,6 +531,12 @@ mod tests {
                 "KIRO_HOME",
                 "/srv/kiro",
                 "/srv/kiro/settings/mcp.json",
+            ),
+            (
+                McpAppType::Copilot,
+                "COPILOT_HOME",
+                "/srv/copilot",
+                "/srv/copilot/mcp-config.json",
             ),
             (
                 McpAppType::Trae,

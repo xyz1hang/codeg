@@ -44,7 +44,6 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::convert::Infallible;
-use std::io::Read;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -112,6 +111,12 @@ const MAX_MEDIA_BYTES: u64 = 1024 * 1024;
 /// refused before anything is applied.
 const MAX_PANEL_STATE_DEPTH: usize = 64;
 
+/// Whether the user chose to keep an instance's pages mounted, or not to;
+/// `None`: never chosen (the manifest's `keepPagesAlive` holds). Asked under
+/// the store lock: memory only, and never calling into the store or the
+/// gate.
+pub type KeepPagesLookup = Arc<dyn Fn(&InstanceId) -> Option<bool> + Send + Sync>;
+
 /// What [`ContributionStore`] needs.
 pub struct ContributionDeps {
     /// The host's revocation gate: commits are checked against it.
@@ -122,6 +127,8 @@ pub struct ContributionDeps {
     pub emitter: EventEmitter,
     /// Where dropped or invalid posts are logged for the extension.
     pub logs: Arc<dyn LogSink>,
+    /// The user's choices whether pages stay mounted.
+    pub keep_pages: KeepPagesLookup,
 }
 
 /// The current state of one instance's interface contributions.
@@ -300,6 +307,30 @@ impl ContributionStore {
         let result = self.try_nav_badge(activation, update);
         self.note_refused(activation, "ui/navBadge", &result);
         result
+    }
+
+    /// The user's choice whether `instance`'s pages stay mounted may have
+    /// changed: shows what holds now, as a numbered delta when it is not
+    /// what was shown. Takes no value: it is read under the store lock, here
+    /// and when an activation is loaded, so whatever order overlapping
+    /// switches and loads come in, the last choice written is shown.
+    /// Nothing to do for an instance not loaded (its load reads the choice).
+    pub fn refresh_keep_pages_alive(&self, instance: &InstanceId) {
+        let Some(activation) = self
+            .lock()
+            .instances
+            .get(instance)
+            .map(|entry| entry.active.activation.clone())
+        else {
+            return;
+        };
+        // Refused only when that activation is gone meanwhile: the one that
+        // follows it reads the choice as it loads.
+        let _ = self.commit_change(&activation, |entry| {
+            Ok(entry
+                .set_keep_pages_alive((self.deps.keep_pages)(instance))
+                .map(|change| (change, SMALL_DELTA_BYTES)))
+        });
     }
 
     /// The active extension contributing `key`'s panel, when the panel is
@@ -547,12 +578,21 @@ impl ContributionStore {
     /// before it was published), so an install never brings back an older
     /// one. Returns whether `active` is installed. Queues events; the caller
     /// flushes. Call outside the store lock.
-    fn install_current(&self, active: Arc<ActiveExtension>, view: ExtensionContributions) -> bool {
+    fn install_current(
+        &self,
+        active: Arc<ActiveExtension>,
+        mut view: ExtensionContributions,
+    ) -> bool {
         let deps = [active.activation.clone()];
         self.deps
             .gate
             .commit(&deps, InFlightKind::Contribution, |_ticket| {
-                self.lock().install(
+                let mut state = self.lock();
+                // Read under the lock (see `refresh_keep_pages_alive`).
+                if let Some(choice) = (self.deps.keep_pages)(active.instance()) {
+                    view.keep_pages_alive = choice;
+                }
+                state.install(
                     &self.generation,
                     Arc::clone(&active),
                     view,
@@ -997,6 +1037,22 @@ impl InstanceContributions {
         })
     }
 
+    /// Takes the user's `choice` whether the pages stay mounted (`None`: the
+    /// manifest's default); `None` when that is what already holds.
+    fn set_keep_pages_alive(&mut self, choice: Option<bool>) -> Option<DeltaChange> {
+        let keep_pages_alive = choice.unwrap_or(self.active.manifest.keep_pages_alive);
+        if self.view.keep_pages_alive == keep_pages_alive {
+            return None;
+        }
+        self.view.keep_pages_alive = keep_pages_alive;
+        let (activation, revision) = self.source();
+        Some(DeltaChange::KeepPagesAlive {
+            activation,
+            revision,
+            keep_pages_alive,
+        })
+    }
+
     /// Applies a handshake's initial status bar and badge values; invalid
     /// ones are skipped and logged for the extension.
     fn seed(&mut self, result: &InitializeResult, logs: &dyn LogSink) -> Vec<DeltaChange> {
@@ -1369,6 +1425,35 @@ fn load_contributions(active: &ActiveExtension, logs: &dyn LogSink) -> Extension
         }
     }
 
+    let mut drawings = BTreeMap::new();
+    for theme in &manifest.contributes.themes {
+        let Some(decor) = &theme.decor else {
+            continue;
+        };
+        for place in decor.ignored() {
+            note(format!(
+                "the theme {}: decor{place} is left out, this Codeg does not know it",
+                theme.id
+            ));
+        }
+        match decor.read_drawings(&active.package_dir) {
+            Ok(read) => {
+                for (_, place) in read.ignored {
+                    note(format!(
+                        "the theme {}: {place} is left out, this Codeg does not know it",
+                        theme.id
+                    ));
+                }
+                drawings.extend(read.files);
+            }
+            // The frontend finds its drawings missing and shows the colors.
+            Err(problem) => note(format!(
+                "the theme {} shows its colors only: {problem}",
+                theme.id
+            )),
+        }
+    }
+
     let status_bar = manifest
         .contributes
         .status_bar
@@ -1391,12 +1476,15 @@ fn load_contributions(active: &ActiveExtension, logs: &dyn LogSink) -> Extension
         icon: manifest.icon.clone(),
         media,
         themes: manifest.contributes.themes.clone(),
+        drawings,
         terminal_themes: manifest.contributes.terminal_themes.clone(),
         quick_messages: manifest.contributes.quick_messages.clone(),
         automation_templates: manifest.contributes.automation_templates.clone(),
         commands: manifest.contributes.commands.clone(),
         settings: manifest.contributes.settings.clone(),
         panels,
+        // The manifest's default; the user's choice is applied on install.
+        keep_pages_alive: manifest.keep_pages_alive,
         status_bar,
         nav_badges: Vec::new(),
         mounts,
@@ -1455,7 +1543,7 @@ fn media_data_url(package_dir: &Path, path: &str) -> Result<String, String> {
         Some("svg") => "image/svg+xml",
         _ => return Err("not a png, jpg, webp, gif or svg image".to_owned()),
     };
-    let bytes = read_package_file(package_dir, &path, MAX_MEDIA_BYTES)?;
+    let bytes = path.read(package_dir, MAX_MEDIA_BYTES)?;
     let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
     Ok(format!("data:{mime};base64,{encoded}"))
 }
@@ -1463,7 +1551,7 @@ fn media_data_url(package_dir: &Path, path: &str) -> Result<String, String> {
 /// A declarative panel's `entry` spec, checked like a pushed one.
 fn read_entry_spec(package_dir: &Path, entry: &PackagePath) -> Result<PanelSpec, String> {
     let limit = u64::try_from(MAX_PANEL_SPEC_BYTES).unwrap_or(u64::MAX);
-    let bytes = read_package_file(package_dir, entry, limit)?;
+    let bytes = entry.read(package_dir, limit)?;
     let value: Value = serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
     if let Some(at) = find_forbidden_key(&value) {
         return Err(format!("it has a forbidden key at {at:?}"));
@@ -1479,41 +1567,6 @@ fn read_entry_spec(package_dir: &Path, entry: &PackagePath) -> Result<PanelSpec,
         ));
     }
     Ok(spec)
-}
-
-/// The bytes of a package file, at most `limit` of them. Only files inside
-/// the package: the path has no `..` (a [`PackagePath`]), and a symbolic
-/// link resolving outside the package is refused.
-fn read_package_file(
-    package_dir: &Path,
-    path: &PackagePath,
-    limit: u64,
-) -> Result<Vec<u8>, String> {
-    let root = std::fs::canonicalize(package_dir)
-        .map_err(|error| format!("{}: {error}", package_dir.display()))?;
-    let file = std::fs::canonicalize(path.to_path(package_dir))
-        .map_err(|error| format!("{path}: {error}"))?;
-    if !file.starts_with(&root) {
-        return Err(format!("{path} leads outside the package"));
-    }
-    let metadata = std::fs::metadata(&file).map_err(|error| format!("{path}: {error}"))?;
-    if !metadata.is_file() {
-        return Err(format!("{path} is not a file"));
-    }
-    if metadata.len() > limit {
-        return Err(format!(
-            "{path} is {} bytes, more than {limit}",
-            metadata.len()
-        ));
-    }
-    let mut bytes = Vec::new();
-    std::fs::File::open(&file)
-        .and_then(|handle| handle.take(limit.saturating_add(1)).read_to_end(&mut bytes))
-        .map_err(|error| format!("{path}: {error}"))?;
-    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > limit {
-        return Err(format!("{path} is more than {limit} bytes"));
-    }
-    Ok(bytes)
 }
 
 #[cfg(test)]
@@ -1566,6 +1619,8 @@ mod tests {
         logs: Arc<RecordingLogs>,
         store: Arc<ContributionStore>,
         events: broadcast::Receiver<WebEvent>,
+        /// The user's choice of every instance.
+        keep_pages: Arc<Mutex<Option<bool>>>,
     }
 
     fn fixture() -> Fixture {
@@ -1574,11 +1629,16 @@ mod tests {
         let gate = Arc::new(RevocationGate::new());
         let source = FakeActivationSource::new();
         let logs = Arc::new(RecordingLogs::default());
+        let keep_pages = Arc::new(Mutex::new(None));
         let store = ContributionStore::new(ContributionDeps {
             gate: Arc::clone(&gate),
             activations: source.clone(),
             emitter: EventEmitter::test_web_only(broadcaster),
             logs: logs.clone(),
+            keep_pages: {
+                let choice = Arc::clone(&keep_pages);
+                Arc::new(move |_: &InstanceId| *choice.lock().expect("choice"))
+            },
         });
         Fixture {
             gate,
@@ -1586,6 +1646,7 @@ mod tests {
             logs,
             store,
             events,
+            keep_pages,
         }
     }
 
@@ -1863,6 +1924,48 @@ mod tests {
         assert!(f.logs.lines().is_empty(), "{:?}", f.logs.lines());
     }
 
+    /// A theme's drawings go out with it, read at load; ones that cannot be
+    /// used are left out and told in the extension's log.
+    #[tokio::test]
+    async fn contributions_carry_the_drawings_of_themes() {
+        let snow = json!({ "box": [8, 8], "shapes": [{ "d": "M0 0L8 8" }] });
+        for (text, expected, logged) in [
+            (snow.to_string(), Some(snow), 0),
+            ("<svg/>".to_owned(), None, 1),
+        ] {
+            let package = tempfile::tempdir().expect("package dir");
+            std::fs::write(package.path().join("snow.json"), text).expect("drawing");
+            let manifest: Arc<Manifest> = Arc::new(
+                serde_json::from_value(json!({
+                    "format": 1,
+                    "id": "acme.dusk",
+                    "version": "1.0.0",
+                    "codeg": ">=0.0.0",
+                    "api": 1,
+                    "title": { "en": "Dusk" },
+                    "contributes": {
+                        "themes": [{
+                            "id": "dusk",
+                            "title": { "en": "Dusk" },
+                            "decor": { "art": { "snow": "snow.json" } }
+                        }]
+                    }
+                }))
+                .expect("manifest"),
+            );
+            let mut active = active_extension(activation("acme.dusk", "d1"), manifest);
+            active.package_dir = package.path().to_path_buf();
+            let f = fixture();
+            activate(&f, active).await;
+
+            let snapshot = f.store.snapshot();
+            let extension = extension_of(&snapshot, "acme.dusk");
+            assert_eq!(extension.themes.len(), 1);
+            assert_eq!(extension.drawings.get("snow.json"), expected.as_ref());
+            assert_eq!(f.logs.lines().len(), logged, "{:?}", f.logs.lines());
+        }
+    }
+
     #[tokio::test]
     async fn contributions_snapshot_and_seq_are_atomic() {
         let f = fixture();
@@ -1977,6 +2080,60 @@ mod tests {
             } => assert_eq!(state, &object(json!({ "count": 1 }))),
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn contributions_keep_pages_follows_the_manifest_then_the_user() {
+        let mut f = fixture();
+        let act = activation("acme.board", "a1");
+        let manifest = |keep: bool| {
+            let mut manifest = (*board_manifest("acme.board")).clone();
+            manifest.keep_pages_alive = keep;
+            Arc::new(manifest)
+        };
+        let shown = |f: &Fixture| extension_of(&f.store.snapshot(), "acme.board").keep_pages_alive;
+        // Not loaded: nothing to show, its load reads the choice.
+        f.store.refresh_keep_pages_alive(&act.instance);
+        assert_eq!(f.store.snapshot().seq, 0);
+
+        activate(&f, active_extension(act.clone(), manifest(true))).await;
+        assert!(shown(&f), "the manifest's default");
+        let before = f.store.snapshot().seq;
+        drain(&mut f.events);
+
+        // The user switches it off: one numbered delta, the activation stays.
+        *f.keep_pages.lock().expect("choice") = Some(false);
+        f.store.refresh_keep_pages_alive(&act.instance);
+        // The same again (another window's switch) sends nothing.
+        f.store.refresh_keep_pages_alive(&act.instance);
+        assert!(!shown(&f));
+        let deltas = deltas_of(&drain(&mut f.events));
+        assert_eq!(deltas.len(), 1);
+        assert_eq!(deltas[0].seq, before + 1);
+        assert_eq!(
+            deltas[0].change,
+            DeltaChange::KeepPagesAlive {
+                activation: act.activation.clone(),
+                revision: extension_of(&f.store.snapshot(), "acme.board")
+                    .revision
+                    .clone(),
+                keep_pages_alive: false,
+            }
+        );
+
+        // A new activation is loaded with the choice, whatever its manifest
+        // says.
+        drop(
+            f.gate
+                .revoke(&act.instance, &ExpectedActivation::Current)
+                .expect("revoke"),
+        );
+        activate(
+            &f,
+            active_extension(activation("acme.board", "a2"), manifest(true)),
+        )
+        .await;
+        assert!(!shown(&f));
     }
 
     #[tokio::test]

@@ -93,6 +93,7 @@ vi.mock("@/components/conversations/use-conversation-export", () => ({
     exportHtml: vi.fn(),
     exportImage: vi.fn(),
   }),
+  hasExportableTranscript: () => false,
 }))
 
 import enMessages from "@/i18n/messages/en.json"
@@ -216,6 +217,15 @@ describe("MobileConversationHost", () => {
     go("?tab=conversations")
     expect(views()).toEqual([["5", "true", "false"]])
     expect(screen.queryByTestId("read-marker")).toBeNull()
+  })
+
+  it("leaves no caret in a conversation out of sight", () => {
+    // With one there, iOS scrolls no list on the screens after it.
+    renderHost()
+    go("?tab=conversations&v=conv&id=5")
+    document.getSelection()?.collapse(screen.getByTestId("tab-view"), 0)
+    go("?tab=conversations")
+    expect(document.getSelection()?.rangeCount).toBe(0)
   })
 
   it(`keeps the ${MOBILE_KEPT_CONVERSATIONS} most recently shown`, async () => {

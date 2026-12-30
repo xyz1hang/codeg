@@ -18,6 +18,7 @@
 //!   newtypes every contribution uses ([`PackagePath`], [`ContributionId`],
 //!   [`IconRef`], [`PackageVersion`], [`VersionRange`]);
 //! - [`contributes`]: every contribution type;
+//! - [`theme_decor`]: what a theme may add to its colors;
 //! - [`theme`]: UI themes and terminal color schemes with their strict value
 //!   syntax;
 //! - [`keybinding`]: the keyboard shortcut syntax;
@@ -28,12 +29,15 @@ pub mod contributes;
 pub mod keybinding;
 pub mod mounts;
 pub mod theme;
+pub mod theme_decor;
 pub mod validate;
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::fs;
 use std::hash::{Hash, Hasher};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
@@ -69,6 +73,7 @@ pub use theme::{
     TerminalColors, TerminalThemeContribution, ThemeContribution, ThemeTokens, TERMINAL_COLOR_KEYS,
     THEME_TOKENS,
 };
+pub use theme_decor::{drawing_schema, DecorDrawings, ThemeDecor, ThemeDecorError, DECOR_PARTS};
 pub use validate::{
     load_linked_folder, load_package, parse_manifest, parse_manifest_value, validate_manifest,
     validate_package, AgentIssue, ExtensionLimits, HostCompat, IssueSeverity, LoadedFolder,
@@ -160,6 +165,14 @@ pub struct Manifest {
     /// The extension's own process. Without it the extension is declarative.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub runtime: Option<RuntimeSpec>,
+    /// API 1.6: whether the extension's pages stay mounted once opened,
+    /// hidden, while the user is on another page (the conversations, another
+    /// extension's page): their state is kept, and so is the memory they
+    /// use. Only the default: the user can change it per extension. Absent:
+    /// a page is unmounted as soon as it is left. Needs a panel with the
+    /// `page` placement; tabs of the workspace side panel are not concerned.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub keep_pages_alive: bool,
     /// What the extension may do through Codeg.
     // Read as a set, so a repeated capability is taken once; the schema says
     // a list for the same reason (CCR S1-1).
@@ -173,6 +186,12 @@ pub struct Manifest {
     /// automatically).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recommends: Vec<Recommendation>,
+}
+
+// serde's `skip_serializing_if` passes a reference.
+#[allow(clippy::trivially_copy_pass_by_ref)]
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// When an extension's process runs (plan §5).
@@ -273,6 +292,14 @@ impl Manifest {
             .panels
             .iter()
             .find(|panel| panel.id.as_str() == id)
+    }
+
+    /// Whether any panel can be shown as a full page.
+    pub fn has_page(&self) -> bool {
+        self.contributes
+            .panels
+            .iter()
+            .any(|panel| panel.has_placement(PanelPlacement::Page))
     }
 
     /// The agent declaration with the given id.
@@ -612,6 +639,36 @@ impl PackagePath {
             out.push(segment);
         }
         out
+    }
+
+    /// The bytes of the file in the package at `root`, at most `limit` of them.
+    /// A link that leads out of the package is refused. Blocking file I/O.
+    ///
+    /// # Errors
+    ///
+    /// Why there are none, in words.
+    pub fn read(&self, root: &Path, limit: u64) -> Result<Vec<u8>, String> {
+        let within =
+            fs::canonicalize(root).map_err(|error| format!("{}: {error}", root.display()))?;
+        let file = fs::canonicalize(self.to_path(root)).map_err(|error| error.to_string())?;
+        if !file.starts_with(&within) {
+            return Err("it leads outside the package".to_owned());
+        }
+        let metadata = fs::metadata(&file).map_err(|error| error.to_string())?;
+        if !metadata.is_file() {
+            return Err("it is not a file".to_owned());
+        }
+        if metadata.len() > limit {
+            return Err(format!("it is {} bytes, more than {limit}", metadata.len()));
+        }
+        let mut bytes = Vec::new();
+        fs::File::open(&file)
+            .and_then(|handle| handle.take(limit.saturating_add(1)).read_to_end(&mut bytes))
+            .map_err(|error| error.to_string())?;
+        if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > limit {
+            return Err(format!("it is more than {limit} bytes"));
+        }
+        Ok(bytes)
     }
 
     /// Whether the path lies inside the directory `dir` (a `/`-separated

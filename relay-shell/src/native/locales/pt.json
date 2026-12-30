@@ -7,6 +7,7 @@
   "list.empty.step2": "Leia o código exibido ou digite o endereço e o token de acesso.",
   "list.plaintext": "Sem criptografia",
   "list.version": "Codeg {version}",
+  "list.privacy": "Política de Privacidade",
   "list.more": "Mais opções para {name}",
   "list.rename": "Renomear",
   "list.remove": "Remover",
@@ -168,5 +169,5 @@
   "error.srnHostNotFound.title": "{name} não está na sua conta do SpaceRing",
   "error.srnHostNotFound.body": "Ele pode ter saído do SpaceRing. Atualize a lista ou entre de novo nos ajustes de relay do Codeg no computador.",
   "opening.connecting": "Conectando a {name}…",
-  "opening.list": "Todos os computadores"
+  "opening.downloading": "Baixando a interface…"
 }

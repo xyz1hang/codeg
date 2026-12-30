@@ -7,6 +7,7 @@
   "list.empty.step2": "امسح الرمز الذي يظهر، أو أدخل العنوان ورمز الوصول.",
   "list.plaintext": "غير مشفّر",
   "list.version": "Codeg {version}",
+  "list.privacy": "سياسة الخصوصية",
   "list.more": "المزيد لـ {name}",
   "list.rename": "إعادة التسمية",
   "list.remove": "إزالة",
@@ -168,5 +169,5 @@
   "error.srnHostNotFound.title": "{name} ليس في حساب SpaceRing الخاص بك",
   "error.srnHostNotFound.body": "ربما سجّل الخروج من SpaceRing. حدّث القائمة، أو سجّل دخوله مرة أخرى من إعدادات المُرحِّل في Codeg على الحاسوب.",
   "opening.connecting": "جارٍ الاتصال بـ {name}…",
-  "opening.list": "كل أجهزة الكمبيوتر"
+  "opening.downloading": "جارٍ تنزيل الواجهة…"
 }

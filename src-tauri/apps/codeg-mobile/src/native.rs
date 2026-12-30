@@ -35,9 +35,19 @@ impl Hooks {
 
 /// What this build offers the pages on top of the proxy's own.
 fn features() -> Vec<&'static str> {
-    let mut features = vec!["open-external"];
+    let mut features = vec!["reconnect", "open-external"];
     if cfg!(mobile) {
-        features.extend(["share-file", "save-file", "haptics", "theme", "push"]);
+        features.extend([
+            "share-file",
+            "save-file",
+            "haptics",
+            "theme",
+            "push",
+            // Declared to the system by this build (`Info.ios.plist`, the
+            // plugin's `AndroidManifest.xml`).
+            "microphone",
+            "keep-awake",
+        ]);
     }
     // iOS gives the page `env(safe-area-inset-*)`; Android's WebView, under
     // edge-to-edge bars, not always.
@@ -48,14 +58,14 @@ fn features() -> Vec<&'static str> {
 }
 
 impl NativeHooks for Hooks {
-    fn open_switcher(&self, host_id: &str) {
-        let query: String = url::form_urlencoded::Serializer::new(String::new())
-            .append_pair("from", host_id)
-            .finish();
-        let url = format!("{}?{query}", crate::LAUNCHER_URL);
-        if let Err(err) = crate::state::navigate(&self.app, &url) {
-            log::warn!("could not show the launcher: {}", err.detail);
-        }
+    fn open_switcher(&self, host_id: &str, removed: bool) {
+        crate::state::show_launcher(&self.app, host_id, removed.then_some("revoked"));
+    }
+
+    fn reconnect(&self, host_id: &str) -> HookFuture<()> {
+        let state = self.app.state::<crate::state::MobileState>().inner().clone();
+        let host_id = host_id.to_string();
+        Box::pin(async move { state.reroute(&host_id).await })
     }
 
     fn page_ready(&self, host_id: &str) {
@@ -118,6 +128,17 @@ impl NativeHooks for Hooks {
                 log::warn!("could not style the status bar: {err}");
             }
         });
+    }
+
+    #[cfg(mobile)]
+    fn keep_awake(&self, on: bool) -> HookFuture<()> {
+        use tauri_plugin_codeg_native::CodegNativeExt;
+        let app = self.app.clone();
+        Box::pin(async move {
+            if let Err(err) = app.codeg_native().set_keep_awake(on).await {
+                log::warn!("could not keep the screen on (or let it go): {err}");
+            }
+        })
     }
 
     fn push_state(&self, host_id: &str) -> HookFuture<Option<PushSwitch>> {
@@ -221,6 +242,8 @@ mod tests {
         assert!(offered.contains(&"open-external"));
         assert_eq!(offered.contains(&"share-file"), cfg!(mobile));
         assert_eq!(offered.contains(&"push"), cfg!(mobile));
+        assert_eq!(offered.contains(&"microphone"), cfg!(mobile));
+        assert_eq!(offered.contains(&"keep-awake"), cfg!(mobile));
         assert_eq!(offered.contains(&"insets"), cfg!(target_os = "android"));
         for feature in &offered {
             assert!(
